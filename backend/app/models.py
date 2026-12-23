@@ -14,7 +14,7 @@ from sqlalchemy import (
     UniqueConstraint,
     func,
 )
-from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -26,6 +26,10 @@ class UserRole(str, enum.Enum):
     admin = "admin"
     annotator = "annotator"
     reviewer = "reviewer"
+
+
+# Tools an admin can enable per task; the annotation screen only shows enabled ones.
+ANNOTATION_TOOLS = ("segment", "image_caption", "box", "box_caption", "ocr")
 
 
 class MinRoleToAddClass(str, enum.Enum):
@@ -105,6 +109,10 @@ class Task(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     classes: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list)
+    class_colors: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
+    enabled_tools: Mapped[list[str]] = mapped_column(
+        ARRAY(Text), nullable=False, default=lambda: list(ANNOTATION_TOOLS)
+    )
     min_role_to_add_class: Mapped[MinRoleToAddClass] = mapped_column(
         Enum(MinRoleToAddClass, name="min_role_to_add_class"),
         default=MinRoleToAddClass.admin,
@@ -183,7 +191,11 @@ class Image(Base):
         ForeignKey("jobs.id", ondelete="CASCADE"), nullable=True
     )
     is_golden: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Passed by annotator (Shift+Delete) — excluded from task export.
+    is_skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     image_source: Mapped[str] = mapped_column(String(1024), nullable=False)
+    # Boxes the model found but GT lacks: [{"class", "x_center", "y_center", "w", "h"}], normalized.
+    missing_boxes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     order_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tag: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list)
     caption: Mapped[str | None] = mapped_column(Text, nullable=True)

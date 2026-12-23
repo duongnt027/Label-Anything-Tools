@@ -16,6 +16,7 @@ from app.config import settings
 from app.database import get_db
 from app.deps import get_current_user, require_roles
 from app.models import (
+    ANNOTATION_TOOLS,
     Box,
     BoxStatus,
     Image,
@@ -32,6 +33,7 @@ from app.models import (
     UserRole,
 )
 from app.schemas import (
+    ClassUpdateIn,
     ExportGoldenOptions,
     ExportOptions,
     MountDirEntry,
@@ -57,6 +59,7 @@ from app.services.tasks import (
     copy_images_to_golden_pool,
     _rewrite_annotation_paths_for_renames,
     copy_images_to_task,
+    discover_mount_annotation_items,
     ensure_storage,
     export_golden_pool_zip,
     export_task_zip,
@@ -69,6 +72,7 @@ from app.services.tasks import (
     parse_annos_upload,
     resolve_mount_dir,
     storage_path,
+    task_enabled_tools,
 )
 from app.services.jobs import count_job_images, count_task_images, write_log
 
@@ -175,6 +179,8 @@ def _task_out(db: Session, task: Task) -> TaskOut:
         completed_jobs=completed_jobs,
         process=process,
         classes=task.classes or [],
+        class_colors={str(k): str(v) for k, v in (task.class_colors or {}).items() if v},
+        enabled_tools=task_enabled_tools(task),
         min_role_to_add_class=task.min_role_to_add_class.value,
         golden_per_job=task.golden_per_job,
         chunk_size=task.chunk_size,
@@ -227,6 +233,8 @@ async def create_task(
     if server_folder and server_folder.strip():
         folder = _folder_from_server_mount(server_folder)
         sources = list_mount_folder_images(folder)
+        if not annotation_items:
+            annotation_items = discover_mount_annotation_items(folder)
     elif files:
         for f in files:
             raw_name = (f.filename or "").lower()
@@ -279,6 +287,7 @@ async def create_task(
         raise HTTPException(400, str(ex)) from ex
     labeled = 0
     if annotation_items:
+        db.flush()  # autoflush is off: last chunk's images are still pending
         labeled = apply_task_json_by_filename(db, task, annotation_items, user.id)
     detail = f"Created task with {len(sources)} images"
     if server_folder and server_folder.strip():
@@ -323,6 +332,12 @@ def update_task(
         if len(name) > 255:
             raise HTTPException(400, "Tên task quá dài")
         task.name = name
+        task.modifier_id = user.id
+    if body.enabled_tools is not None:
+        unknown = set(body.enabled_tools) - set(ANNOTATION_TOOLS)
+        if unknown:
+            raise HTTPException(400, f"Công cụ không hợp lệ: {', '.join(sorted(unknown))}")
+        task.enabled_tools = [t for t in ANNOTATION_TOOLS if t in body.enabled_tools]
         task.modifier_id = user.id
     db.commit()
     db.refresh(task)
@@ -697,6 +712,7 @@ def delete_task(task_id: int, user: User = Depends(require_roles("admin")), db: 
 def add_class(
     task_id: int,
     class_name: str,
+    color: str | None = None,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
@@ -707,19 +723,30 @@ def add_class(
 
     if not can_add_class(user, task) and user.role != UserRole.admin:
         raise HTTPException(403)
+    trimmed = class_name.strip()
+    if not trimmed:
+        raise HTTPException(400, "Tên class không được trống")
     existing = task.classes or []
-    if not any(c.lower() == class_name.lower() for c in existing):
-        task.classes = list(existing) + [class_name]
-        write_log(
-            db,
-            actor_id=user.id,
-            action=LogAction.add_class,
-            target_type=LogTargetType.class_,
-            target_id=task.id,
-            detail=f"Added class {class_name}",
-        )
-        db.commit()
-    return {"classes": task.classes}
+    if any(c.lower() == trimmed.lower() for c in existing):
+        raise HTTPException(400, "Class trùng tên đã tồn tại")
+    task.classes = list(existing) + [trimmed]
+    if color and color.strip():
+        colors = {str(k): str(v) for k, v in (task.class_colors or {}).items()}
+        colors[trimmed] = color.strip()
+        task.class_colors = colors
+    write_log(
+        db,
+        actor_id=user.id,
+        action=LogAction.add_class,
+        target_type=LogTargetType.class_,
+        target_id=task.id,
+        detail=f"Added class {trimmed}",
+    )
+    db.commit()
+    return {
+        "classes": task.classes,
+        "class_colors": {str(k): str(v) for k, v in (task.class_colors or {}).items() if v},
+    }
 
 
 @router.delete("/{task_id}/classes/{class_name}")
@@ -756,6 +783,82 @@ def remove_class(
     )
     db.commit()
     return {"ok": True, "classes": task.classes}
+
+
+@router.patch("/{task_id}/classes/{class_name}")
+def update_class(
+    task_id: int,
+    class_name: str,
+    body: ClassUpdateIn,
+    user: User = Depends(require_roles("admin")),
+    db: Session = Depends(get_db),
+):
+    from app.models import Box
+
+    task = db.get(Task, task_id)
+    if not task:
+        raise HTTPException(404)
+    if not body.new_name and not body.color:
+        raise HTTPException(400, "Cần new_name hoặc color")
+
+    target_lower = class_name.lower()
+    classes = list(task.classes or [])
+    match_idx = next((i for i, c in enumerate(classes) if c.lower() == target_lower), None)
+    if match_idx is None:
+        raise HTTPException(404, "Class không tồn tại")
+
+    old_name = classes[match_idx]
+    new_name = old_name
+    if body.new_name is not None:
+        trimmed = body.new_name.strip()
+        if not trimmed:
+            raise HTTPException(400, "Tên class không được trống")
+        if trimmed.lower() != old_name.lower() and any(
+            c.lower() == trimmed.lower() for c in classes
+        ):
+            raise HTTPException(400, "Class trùng tên đã tồn tại")
+        new_name = trimmed
+        classes[match_idx] = new_name
+        task.classes = classes
+
+    colors = {str(k): str(v) for k, v in (task.class_colors or {}).items()}
+    old_color_key = next((k for k in colors if k.lower() == target_lower), None)
+    preserved = colors.pop(old_color_key, None) if old_color_key else None
+
+    if body.color is not None:
+        color = body.color.strip()
+        if not color:
+            raise HTTPException(400, "Màu không hợp lệ")
+        colors[new_name] = color
+    elif preserved is not None:
+        colors[new_name] = preserved
+
+    task.class_colors = colors
+    task.modifier_id = user.id
+
+    if new_name.lower() != old_name.lower():
+        img_ids = [i.id for i in db.query(Image).filter(Image.task_id == task_id).all()]
+        if img_ids:
+            boxes = db.query(Box).filter(Box.img_id.in_(img_ids)).all()
+            for box in boxes:
+                if (box.class_ or "").lower() == old_name.lower():
+                    box.class_ = new_name
+
+    write_log(
+        db,
+        actor_id=user.id,
+        action=LogAction.add_class,
+        target_type=LogTargetType.class_,
+        target_id=task.id,
+        detail=f"Updated class {old_name} -> {new_name}",
+    )
+    db.commit()
+    return {
+        "classes": task.classes,
+        "class_colors": task.class_colors or {},
+        "renamed_from": old_name,
+        "name": new_name,
+    }
 
 
 @router.get("/{task_id}/assignees", response_model=list[UserOut])
@@ -1007,6 +1110,7 @@ def export_task(
         include_images=opts.include_images,
         include_rejected=opts.include_rejected,
         job_ids=opts.job_ids,
+        include_skipped=opts.include_skipped,
     )
     return Response(
         content=data,
@@ -1035,4 +1139,11 @@ async def import_task(
         raise HTTPException(400, "annos.json không hợp lệ")
     count = import_task_json(db, task_id, items, user.id)
     db.commit()
-    return {"updated": count}
+    total = len(items)
+    skipped = total - count
+    if total and count == 0:
+        raise HTTPException(
+            400,
+            f"Không khớp ảnh nào (0/{total}). Kiểm tra trường path/filename trong JSON trùng tên file ảnh trên task.",
+        )
+    return {"updated": count, "total": total, "skipped": skipped}

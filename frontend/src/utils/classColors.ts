@@ -37,13 +37,23 @@ export function buildClassColorIndex(classes: string[]): Map<string, number> {
  * Color for a class name. Prefer task-list index (maximally spaced).
  * Unknown names get a hash slot in a sparse band so they rarely collide with listed ones.
  */
-export function classColorForName(className: string, classIndex?: Map<string, number>): string {
+export function classColorForName(
+  className: string,
+  classIndex?: Map<string, number>,
+  customColors?: Record<string, string> | Map<string, string>,
+): string {
   const key = (className || "?").trim().toLowerCase() || "?";
+  if (customColors) {
+    const hit =
+      customColors instanceof Map
+        ? customColors.get(key) ?? customColors.get(className.trim())
+        : customColors[key] ?? customColors[className.trim()];
+    if (hit) return hit;
+  }
   const idx = classIndex?.get(key);
   if (idx != null) return classColor(idx);
   let h = 0;
   for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
-  // Offset into a later band so unknown labels don't steal early golden slots
   return classColor(48 + (Math.abs(h) % 48));
 }
 

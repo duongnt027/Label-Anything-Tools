@@ -148,7 +148,7 @@ export function MountFolderTree({ value, onChange, disabled = false }: Props) {
           {error && <p className="form-error mount-tree-error">{error}</p>}
           {!childrenByPath[""] && !error && <p className="anno-muted mount-tree-loading">Đang tải...</p>}
           {childrenByPath[""]?.length === 0 && !error && (
-            <p className="anno-muted">Không có thư mục mount (vd: sample_images).</p>
+            <p className="anno-muted">Không có thư mục mount (vd: mapping_data).</p>
           )}
           <ul className="mount-tree-root">{renderLevel("", 0)}</ul>
         </div>

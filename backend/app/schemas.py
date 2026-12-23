@@ -115,6 +115,12 @@ class TaskCreate(BaseModel):
 
 class TaskUpdate(BaseModel):
     name: str | None = None
+    enabled_tools: list[str] | None = None
+
+
+class ClassUpdateIn(BaseModel):
+    new_name: str | None = None
+    color: str | None = None
 
 
 class TaskOut(BaseModel):
@@ -125,6 +131,8 @@ class TaskOut(BaseModel):
     completed_jobs: int
     process: float
     classes: list[str]
+    class_colors: dict[str, str] = Field(default_factory=dict)
+    enabled_tools: list[str] = Field(default_factory=list)
     min_role_to_add_class: str
     golden_per_job: int
     chunk_size: int
@@ -168,6 +176,8 @@ class TaskAssigneesIn(BaseModel):
 class TrackBoxesDeleteIn(BaseModel):
     track_id: str
     from_order_index: int = 0
+    # Restrict to these images (e.g. the filtered image list); None = whole job.
+    image_ids: list[int] | None = None
 
 
 class BoxIn(BaseModel):
@@ -198,6 +208,7 @@ class ImageUpdate(BaseModel):
     caption: str | None = None
     details: str | None = None
     tag: list[str] | None = None
+    is_skipped: bool | None = None
 
 
 class ExportOptions(BaseModel):
@@ -207,6 +218,8 @@ class ExportOptions(BaseModel):
     # legacy alias kept for older clients
     include_rejected: bool | None = None
     job_ids: list[int] | None = None
+    # Include images passed by annotators (Shift+Delete); excluded by default.
+    include_skipped: bool = False
 
 
 class ExportGoldenOptions(BaseModel):

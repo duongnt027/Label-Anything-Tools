@@ -1,0 +1,13 @@
+{
+  "truck": "#2e1401",
+  "car": "#0000ff",
+  "person": "#ff80ec",
+  "motorcycle": "#00ffff",
+  "bicycle": "#008b8b",
+  "helmet": "#a4ecaa",
+  "license plate": "#808000",
+  "no helmet": "#f35456",
+  "bus": "#00ff4d",
+  "fire": "#ff8000",
+  "smoke": "#ffff00"
+}

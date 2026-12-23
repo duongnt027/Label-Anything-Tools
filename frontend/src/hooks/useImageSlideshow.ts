@@ -14,6 +14,8 @@ export function useImageSlideshow(
   imageCount: number,
   getIdx: () => number,
   goToNext: () => void | Promise<void>,
+  /** Whether there is a next image (e.g. within the filtered list); defaults to full-list end. */
+  hasNext?: () => boolean,
 ) {
   const [playing, setPlaying] = useState(false);
   const [speedIndex, setSpeedIndex] = useState(0);
@@ -32,7 +34,7 @@ export function useImageSlideshow(
       while (!cancelled) {
         await new Promise((r) => window.setTimeout(r, SLIDESHOW_GAP_MS[speed]));
         if (cancelled) return;
-        if (getIdx() >= imageCount - 1) {
+        if (hasNext ? !hasNext() : getIdx() >= imageCount - 1) {
           setPlaying(false);
           return;
         }
@@ -48,7 +50,7 @@ export function useImageSlideshow(
     return () => {
       cancelled = true;
     };
-  }, [playing, imageCount, getIdx, goToNext, speed]);
+  }, [playing, imageCount, getIdx, goToNext, hasNext, speed]);
 
   useEffect(() => {
     if (imageCount <= 1) setPlaying(false);

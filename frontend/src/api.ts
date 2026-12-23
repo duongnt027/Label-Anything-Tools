@@ -212,7 +212,11 @@ export type LaImage = {
   status: string;
   caption: string | null;
   details: string | null;
+  /** Boxes the model found but GT lacks (normalized center format). */
+  missing_boxes?: { class: string; x_center: number; y_center: number; w: number; h: number }[];
   is_golden?: boolean;
+  /** Passed via Shift+Delete — excluded from export by default. */
+  is_skipped?: boolean;
   box_count?: number;
   class_count?: number;
 };

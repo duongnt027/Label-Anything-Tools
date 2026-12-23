@@ -4,8 +4,16 @@ import { api, Box, LaImage } from "../api";
 import AnnotationScreen from "../components/AnnotationScreen";
 import { BoxesCache, fetchImageBoxes, prefetchImageBoxes } from "../utils/boxesCache";
 import { preloadImageId } from "../utils/imagePrefetch";
+import { TASK_IMPORT_EVENT } from "../utils/taskImportSync";
+import { TASK_CLASSES_EVENT } from "../utils/taskClassSync";
+import { AnnotationTool } from "../utils/annotationTools";
 
-type TaskLite = { id: number; classes?: string[] };
+type TaskLite = {
+  id: number;
+  classes?: string[];
+  class_colors?: Record<string, string>;
+  enabled_tools?: AnnotationTool[];
+};
 
 export default function GoldenEditor() {
   const { imageId } = useParams();
@@ -14,11 +22,48 @@ export default function GoldenEditor() {
   const [idx, setIdx] = useState(0);
   const [boxes, setBoxes] = useState<Box[]>([]);
   const [taskClasses, setTaskClasses] = useState<string[]>([]);
+  const [taskClassColors, setTaskClassColors] = useState<Record<string, string>>({});
+  const [enabledTools, setEnabledTools] = useState<AnnotationTool[] | undefined>(undefined);
   const [taskId, setTaskId] = useState<number | null>(null);
   const boxesCacheRef = useRef<BoxesCache>(new Map());
   const navTokenRef = useRef(0);
   const idxRef = useRef(0);
   idxRef.current = idx;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+
+  useEffect(() => {
+    if (!taskId) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId: number }>).detail;
+      if (detail?.taskId !== taskId) return;
+      boxesCacheRef.current.clear();
+      const im = imagesRef.current[idxRef.current];
+      if (!im) return;
+      void api<Box[]>(`/api/images/${im.id}/boxes`).then((b) => {
+        boxesCacheRef.current.set(im.id, b);
+        setBoxes(b);
+      });
+      void api<TaskLite>(`/api/tasks/${taskId}`)
+        .then((t) => setTaskClasses(t.classes || []))
+        .catch(() => {});
+    };
+    window.addEventListener(TASK_IMPORT_EVENT, handler);
+    return () => window.removeEventListener(TASK_IMPORT_EVENT, handler);
+  }, [taskId]);
+
+  useEffect(() => {
+    if (!taskId) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId: number; classes: string[]; class_colors: Record<string, string> }>)
+        .detail;
+      if (detail?.taskId !== taskId) return;
+      setTaskClasses(detail.classes);
+      setTaskClassColors(detail.class_colors);
+    };
+    window.addEventListener(TASK_CLASSES_EVENT, handler);
+    return () => window.removeEventListener(TASK_CLASSES_EVENT, handler);
+  }, [taskId]);
 
   useEffect(() => {
     if (!imageId) return;
@@ -33,6 +78,8 @@ export default function GoldenEditor() {
       try {
         const task = await api<TaskLite>(`/api/tasks/${tid}`);
         setTaskClasses(task.classes || []);
+        setTaskClassColors(task.class_colors || {});
+        setEnabledTools(task.enabled_tools);
       } catch {
         /* ignore */
       }
@@ -61,23 +108,27 @@ export default function GoldenEditor() {
   }, [idx, images]);
 
   const syncToImageIndex = useCallback(
-    async (next: number) => {
+    (next: number) => {
       if (next < 0 || next >= images.length) return;
       const im = images[next];
       if (!im) return;
       const token = ++navTokenRef.current;
-      try {
-        const [boxesData] = await Promise.all([
-          fetchImageBoxes(im.id, boxesCacheRef.current),
-          preloadImageId(im.id),
-        ]);
-        if (token !== navTokenRef.current) return;
-        setBoxes(boxesData);
-        setIdx(next);
-      } catch {
-        if (token !== navTokenRef.current) return;
-        setIdx(next);
-      }
+
+      const cachedBoxes = boxesCacheRef.current.get(im.id);
+      setIdx(next);
+      setBoxes(cachedBoxes ?? []);
+      void preloadImageId(im.id).catch(() => {});
+
+      if (cachedBoxes) return;
+
+      void fetchImageBoxes(im.id, boxesCacheRef.current)
+        .then((boxesData) => {
+          if (token !== navTokenRef.current) return;
+          setBoxes(boxesData);
+        })
+        .catch(() => {
+          if (token !== navTokenRef.current) return;
+        });
     },
     [images],
   );
@@ -125,6 +176,8 @@ export default function GoldenEditor() {
       }}
       taskId={tid}
       taskClasses={taskClasses}
+      taskClassColors={taskClassColors}
+      enabledTools={enabledTools}
       onTaskClassesChange={setTaskClasses}
       canEdit
       onBack={() => nav(`/admin/tasks/${tid}?tab=golden`)}

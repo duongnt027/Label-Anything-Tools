@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CSSProperties, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 import { api, Box, imageUrl, LaImage } from "../api";
@@ -6,19 +6,30 @@ import { useAuth } from "../auth";
 import AnnotationCanvas, { AnnotateTool, AnnotationCanvasHandle } from "./AnnotationCanvas";
 import { ClassCombobox } from "./ClassCombobox";
 import { ColoredOutlineChip } from "./ColoredOutlineChip";
-import { IconBox, IconDiamond, IconEye, IconEyeOff, IconHand, IconSegment } from "./icons";
+import { IconBox, IconDiamond, IconEye, IconEyeOff, IconHand, IconInfo, IconSegment, IconTrash } from "./icons";
+import { AnnoHelpModal } from "./AnnoHelpModal";
 import { AnnoSlideshowToggle } from "./AnnoSlideshowToggle";
 import { AnnoImageListItem } from "./AnnoImageListItem";
+import { AnnoImageSearch } from "./AnnoImageSearch";
+import {
+  buildImageSearchEntries,
+  filterImageSearchEntries,
+  filteredProgress,
+  imageDisplayName,
+  stepVisibleIndex,
+} from "../utils/imageSearch";
+import { ClearAllBoxesModal, CLEAR_ALL_BOXES_SKIP_KEY } from "./ClearAllBoxesModal";
 import { useImageSlideshow } from "../hooks/useImageSlideshow";
 import { boxCreatePayload, boxGeometry, cloneBox, isSegmentAnnotation, makeOptimisticBox } from "../utils/boxPayload";
 import { AnnoShapeList } from "./AnnoShapeList";
 import { buildClassColorIndex, classColorForName } from "../utils/classColors";
 import { parseTagDetails } from "../utils/tagDetails";
 import { getBoxTrackId, withBoxTrackMeta } from "../utils/boxTrack";
+import { AnnotationTool } from "../utils/annotationTools";
 
 const IMAGE_ERROR_TAGS = ["Thiếu box", "Thừa box", "Sai Caption"];
 
-const HOTKEY_SINGLE_KEYS = new Set(["d", "f", "b", "s", "h", "x", "n"]);
+const HOTKEY_SINGLE_KEYS = new Set(["d", "f", "b", "s", "h", "x", "n", "a"]);
 
 type HistoryRecord = { undo: () => Promise<void>; redo: () => Promise<void> };
 
@@ -36,6 +47,9 @@ type Props = {
   onBoxesChange?: (updater: (boxes: Box[]) => Box[]) => void;
   taskId: number;
   taskClasses: string[];
+  taskClassColors?: Record<string, string>;
+  /** Tools enabled on the task (admin setting); undefined = all. */
+  enabledTools?: AnnotationTool[];
   onTaskClassesChange: (classes: string[]) => void;
   canEdit: boolean;
   lockedByUsername?: string | null;
@@ -70,6 +84,8 @@ export default function AnnotationScreen({
   onBoxesChange,
   taskId,
   taskClasses,
+  taskClassColors,
+  enabledTools,
   onTaskClassesChange,
   canEdit,
   lockedByUsername,
@@ -95,8 +111,17 @@ export default function AnnotationScreen({
   const adminView = search.get("admin_view");
   const { user } = useAuth();
   const current = images[idx];
+  const hasTool = (t: AnnotationTool) => !enabledTools || enabledTools.includes(t);
+  const showBoxTool = hasTool("box");
+  const showSegmentTool = hasTool("segment");
+  const showImageCaption = hasTool("image_caption");
+  const showBoxCaption = hasTool("box_caption");
+  const showOcr = hasTool("ocr");
   const [selectedBox, setSelectedBox] = useState<number | null>(null);
   const [tool, setTool] = useState<AnnotateTool>("hand");
+  const [helpOpen, setHelpOpen] = useState(false);
+  const helpOpenRef = useRef(false);
+  helpOpenRef.current = helpOpen;
   const [defaultDrawClass, setDefaultDrawClass] = useState<string>("");
   /** Most-recently-used class order (newest first). */
   const [classMru, setClassMru] = useState<string[]>([]);
@@ -104,6 +129,9 @@ export default function AnnotationScreen({
   const [activeBoxTagKey, setActiveBoxTagKey] = useState<string | null>(null);
   const [expandedBoxTag, setExpandedBoxTag] = useState<string | null>(null);
   const [goldenMarked, setGoldenMarked] = useState(false);
+  const [showMissing, setShowMissing] = useState(false);
+  const [focusedBoxTag, setFocusedBoxTag] = useState<string | null>(null);
+  const [focusedMissing, setFocusedMissing] = useState(false);
   const [copiedFlash, setCopiedFlash] = useState(false);
   const [savedFlash, setSavedFlash] = useState(false);
   const [imageCaptionDraft, setImageCaptionDraft] = useState("");
@@ -115,9 +143,24 @@ export default function AnnotationScreen({
   const [boxTrackMode, setBoxTrackMode] = useState(false);
   const [segmentTrackMode, setSegmentTrackMode] = useState(false);
   const [taskClassFilter, setTaskClassFilter] = useState("");
-  const [boxContextMenu, setBoxContextMenu] = useState<{ x: number; y: number } | null>(null);
-  const boxContextMenuRef = useRef<{ x: number; y: number } | null>(null);
-  boxContextMenuRef.current = boxContextMenu;
+  const [imageFilter, setImageFilter] = useState("");
+  /** Screen position of the inline box editor (caption / OCR), opened by left-clicking a box. */
+  const [boxEditPos, setBoxEditPos] = useState<{ x: number; y: number } | null>(null);
+  const [clearBoxesPromptCount, setClearBoxesPromptCount] = useState<number | null>(null);
+  const [clearBoxesSkipConfirm, setClearBoxesSkipConfirm] = useState(() => {
+    try {
+      return localStorage.getItem(CLEAR_ALL_BOXES_SKIP_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const clearBoxesSkipConfirmRef = useRef(clearBoxesSkipConfirm);
+  clearBoxesSkipConfirmRef.current = clearBoxesSkipConfirm;
+  const boxEditPosRef = useRef<{ x: number; y: number } | null>(null);
+  boxEditPosRef.current = boxEditPos;
+  const canvasClickStartRef = useRef<{ x: number; y: number } | null>(null);
+  const popCaptionRef = useRef<HTMLTextAreaElement>(null);
+  const popOcrRef = useRef<HTMLTextAreaElement>(null);
 
   const imageListRef = useRef<HTMLDivElement>(null);
   const boxListRef = useRef<HTMLDivElement>(null);
@@ -127,6 +170,8 @@ export default function AnnotationScreen({
   const boxCaptionRef = useRef<HTMLTextAreaElement>(null);
   const ocrRef = useRef<HTMLTextAreaElement>(null);
   const deleteBoxRef = useRef<(id: number) => void>(() => {});
+  const deleteAllBoxesRef = useRef<() => void>(() => {});
+  const toggleSkipRef = useRef<() => void>(() => {});
   const undoRef = useRef<() => void>(() => {});
   const redoRef = useRef<() => void>(() => {});
   const imageIdRef = useRef(0);
@@ -143,15 +188,32 @@ export default function AnnotationScreen({
     imageCount: 0,
     canEdit: false,
     isReview: false,
+    isAdmin: false,
     selectedBox: null as number | null,
+    tools: { box: true, segment: true, imageCaption: true, boxCaption: true, ocr: true },
   });
   const slideshowToggleRef = useRef<() => void>(() => {});
 
-  const fileName = current
-    ? current.filename || current.image_source.split("/").pop() || `image-${current.id}`
-    : "";
+  const fileName = current ? imageDisplayName(current) : "";
 
-  const imagePct = images.length ? Math.round(((idx + 1) / images.length) * 100) : 0;
+  const imageEntries = useMemo(() => buildImageSearchEntries(images), [images]);
+  const visibleImageEntries = useMemo(
+    () => filterImageSearchEntries(imageEntries, imageFilter),
+    [imageEntries, imageFilter],
+  );
+  /** Full-list indices of the filtered images: next/prev, slideshow and track follow this order. */
+  const visibleIndices = useMemo(() => visibleImageEntries.map((e) => e.index), [visibleImageEntries]);
+  const progress = filteredProgress(visibleIndices, images.length, idx, imageFilter.trim() !== "");
+  const visibleIndicesRef = useRef(visibleIndices);
+  visibleIndicesRef.current = visibleIndices;
+  const stepIndex = (from: number, dir: 1 | -1) => stepVisibleIndex(visibleIndicesRef.current, from, dir);
+  /** Frames after `fromIdx` that are in the filtered list. */
+  const visibleImagesAfter = (fromIdx: number) =>
+    visibleIndicesRef.current
+      .filter((i) => i > fromIdx)
+      .map((i) => images[i])
+      .filter((im): im is LaImage => Boolean(im));
+
   const onLastImage = images.length > 0 && idx >= images.length - 1;
   const submitLit = Boolean(showSubmit && onLastImage && submitEnabled !== false && canEdit);
 
@@ -193,6 +255,8 @@ export default function AnnotationScreen({
 
   useEffect(() => {
     setSelectedBox(null);
+    setFocusedBoxTag(null);
+    setFocusedMissing(false);
     setActiveImageTag(null);
     setExpandedBoxTag(null);
     setFocusField(null);
@@ -246,27 +310,26 @@ export default function AnnotationScreen({
   }, [selectedBox, boxes]);
 
   useEffect(() => {
-    if (!boxContextMenu) return;
-    const close = () => setBoxContextMenu(null);
+    setBoxEditPos(null);
+  }, [selectedBox, current?.id]);
+
+  useEffect(() => {
+    if (!boxEditPos) return;
     const onPointer = (e: MouseEvent) => {
       const t = e.target as HTMLElement | null;
-      if (t?.closest(".anno-context-menu")) return;
-      close();
+      if (t?.closest(".anno-box-pop")) return;
+      setBoxEditPos(null);
     };
     window.addEventListener("mousedown", onPointer, true);
-    window.addEventListener("scroll", close, true);
-    return () => {
-      window.removeEventListener("mousedown", onPointer, true);
-      window.removeEventListener("scroll", close, true);
-    };
-  }, [boxContextMenu]);
+    return () => window.removeEventListener("mousedown", onPointer, true);
+  }, [boxEditPos]);
 
   useEffect(() => {
     if (!focusField) return;
     const map: Record<Exclude<FocusField, null>, HTMLElement | null> = {
       imageCaption: imageCaptionRef.current,
-      boxCaption: boxCaptionRef.current,
-      ocr: ocrRef.current,
+      boxCaption: popCaptionRef.current ?? boxCaptionRef.current,
+      ocr: popOcrRef.current ?? ocrRef.current,
       class: null,
     };
     const el = map[focusField];
@@ -291,8 +354,21 @@ export default function AnnotationScreen({
     imageCount: images.length,
     canEdit,
     isReview: Boolean(isReview),
+    isAdmin: user?.role === "admin",
     selectedBox,
+    tools: {
+      box: showBoxTool,
+      segment: showSegmentTool,
+      imageCaption: showImageCaption,
+      boxCaption: showBoxCaption,
+      ocr: showOcr,
+    },
   };
+
+  // Fall back to Hand when the active drawing tool gets disabled on the task.
+  useEffect(() => {
+    if ((tool === "box" && !showBoxTool) || (tool === "segment" && !showSegmentTool)) setTool("hand");
+  }, [tool, showBoxTool, showSegmentTool]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -302,6 +378,9 @@ export default function AnnotationScreen({
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       const h = hotkeyRef.current;
+
+      // Help popup open: it handles its own keys (Esc), annotation hotkeys are paused.
+      if (helpOpenRef.current) return;
 
       if (mod && k === "s") {
         e.preventDefault();
@@ -314,15 +393,22 @@ export default function AnnotationScreen({
         return;
       }
 
-      if (boxContextMenuRef.current && (k === "o" || k === "c")) {
+      if (
+        boxEditPosRef.current &&
+        !inField &&
+        !mod &&
+        ((k === "o" && h.tools.ocr) || (k === "c" && h.tools.boxCaption))
+      ) {
         e.preventDefault();
         setFocusField(k === "o" ? "ocr" : "boxCaption");
-        setBoxContextMenu(null);
         return;
       }
 
       if (e.key === "Escape") {
-        setBoxContextMenu(null);
+        if (boxEditPosRef.current) {
+          if (t?.closest(".anno-box-pop")) t.blur();
+          setBoxEditPos(null);
+        }
         return;
       }
 
@@ -331,6 +417,12 @@ export default function AnnotationScreen({
       if (e.code === "Space" || e.key === " ") {
         e.preventDefault();
         slideshowToggleRef.current();
+        return;
+      }
+
+      if (k === "m" && !mod) {
+        e.preventDefault();
+        setShowMissing((v) => !v);
         return;
       }
 
@@ -348,31 +440,37 @@ export default function AnnotationScreen({
 
       if (e.key === "ArrowLeft" || k === "d") {
         e.preventDefault();
-        const next = Math.max(0, h.idx - 1);
+        const next = stepIndex(h.idx, -1);
         prefetchIndexRef.current?.(next);
         goToIndexRef.current(next);
       } else if (e.key === "ArrowRight" || k === "f") {
         e.preventDefault();
-        const next = Math.min(h.imageCount - 1, h.idx + 1);
+        const next = stepIndex(h.idx, 1);
         prefetchIndexRef.current?.(next);
         goToIndexRef.current(next);
-      } else if (e.altKey && k === "b" && h.canEdit && !h.isReview) {
+      } else if (e.altKey && k === "b" && h.canEdit && !h.isReview && h.tools.box) {
         e.preventDefault();
         setTool("box");
         setBoxTrackMode((v) => !v);
-      } else if (e.altKey && k === "s" && h.canEdit && !h.isReview) {
+      } else if (e.altKey && k === "s" && h.canEdit && !h.isReview && h.tools.segment) {
         e.preventDefault();
         setTool("segment");
         setSegmentTrackMode((v) => !v);
-      } else if (k === "b" && h.canEdit && !h.isReview) {
+      } else if (k === "b" && h.canEdit && !h.isReview && h.tools.box) {
         e.preventDefault();
         setTool("box");
-      } else if (k === "s" && h.canEdit && !h.isReview) {
+      } else if (k === "s" && h.canEdit && !h.isReview && h.tools.segment) {
         e.preventDefault();
         setTool("segment");
       } else if (k === "h") {
         e.preventDefault();
         setTool("hand");
+      } else if (k === "a" && h.isAdmin && h.canEdit && !h.isReview) {
+        e.preventDefault();
+        void deleteAllBoxesRef.current();
+      } else if (e.shiftKey && e.key === "Delete" && h.canEdit && !h.isReview) {
+        e.preventDefault();
+        void toggleSkipRef.current();
       } else if (
         (k === "x" || e.key === "Delete" || e.key === "Backspace") &&
         h.canEdit &&
@@ -381,7 +479,7 @@ export default function AnnotationScreen({
         if (h.selectedBox == null) return;
         e.preventDefault();
         void deleteBoxRef.current(h.selectedBox);
-      } else if (h.selectedBox == null) {
+      } else if (h.selectedBox == null && h.tools.imageCaption) {
         if (k === "n") {
           e.preventDefault();
           setFocusField("imageCaption");
@@ -402,7 +500,7 @@ export default function AnnotationScreen({
   }, []);
 
   const classIndex = useMemo(() => buildClassColorIndex(taskClasses), [taskClasses]);
-  const colorOf = (cls: string) => classColorForName(cls || "?", classIndex);
+  const colorOf = (cls: string) => classColorForName(cls || "?", classIndex, taskClassColors);
 
   const patchBoxes = (updater: (boxes: Box[]) => Box[]) => {
     if (onBoxesChange) onBoxesChange(updater);
@@ -615,11 +713,9 @@ export default function AnnotationScreen({
     }
   };
 
-  const propagateTrackBoxes = async (startFrameIdx: number, body: Record<string, string>) => {
-    const tail = images.slice(startFrameIdx + 1);
+  const propagateTrackBoxes = async (tail: LaImage[], body: Record<string, string>) => {
     if (!tail.length) return;
     const gen = trackOpGenRef.current;
-    onTrackBoxesInvalidate?.(tail.map((im) => im.id));
     const CONC = 8;
     for (let i = 0; i < tail.length; i += CONC) {
       if (gen !== trackOpGenRef.current) return;
@@ -644,9 +740,7 @@ export default function AnnotationScreen({
 
   const deleteTrackOnFollowingFrames = async (trackId: string, fromFrameIdx: number) => {
     const tailIds: number[] = [];
-    for (let i = fromFrameIdx + 1; i < images.length; i++) {
-      const im = images[i];
-      if (!im) continue;
+    for (const im of visibleImagesAfter(fromFrameIdx)) {
       tailIds.push(im.id);
       try {
         const list = await listBoxesForImage(im.id);
@@ -663,6 +757,87 @@ export default function AnnotationScreen({
       onTrackBoxesInvalidate?.(tailIds);
       onTrackDeleted?.(trackId, tailIds);
     }
+  };
+
+  /** Delete every box of `trackId` on `imageIds` (current frame + track tail). */
+  const removeTrackFromImages = async (trackId: string, fromOrder: number, imageIds: number[]) => {
+    if (mode === "job" && jobId != null) {
+      let trackUrl = `/api/jobs/${jobId}/delete-track-boxes`;
+      if (user?.role === "admin") {
+        const adminQs = new URLSearchParams();
+        adminQs.set("view_as", viewAs || "annotator");
+        adminQs.set("admin_view", adminView || "annotator");
+        trackUrl += `?${adminQs.toString()}`;
+      }
+      await api(trackUrl, {
+        method: "POST",
+        body: JSON.stringify({ track_id: trackId, from_order_index: fromOrder, image_ids: imageIds }),
+      });
+    } else {
+      for (const imageId of imageIds) {
+        const list = await listBoxesForImage(imageId);
+        for (const b of list) {
+          if (getBoxTrackId(b.details) === trackId) await deleteBoxQuiet(b.id);
+        }
+      }
+    }
+    onTrackBoxesInvalidate?.(imageIds);
+    onTrackDeleted?.(trackId, imageIds.slice(1));
+  };
+
+  /** Undo removes the box and all its track copies; redo recreates them on the same frames. */
+  const recordTrackCreateHistory = (
+    created: Box,
+    payload: Record<string, string>,
+    tail: LaImage[],
+    propagation: { current: Promise<void> },
+  ) => {
+    const trackId = getBoxTrackId(payload.details)!;
+    const imageId = created.img_id ?? imageIdRef.current;
+    const fromOrder = images.find((im) => im.id === imageId)?.order_index ?? 0;
+    const idRef = { id: created.id };
+    const shown = { box: created };
+    pushHistory({
+      undo: async () => {
+        // Hide it right away; the server cleanup below can take a while on long tracks.
+        patchBoxes((prev) => prev.filter((b) => b.id !== idRef.id));
+        setSelectedBox((cur) => (cur === idRef.id ? null : cur));
+        try {
+          // Stop the copy loop first so no box lands after the delete.
+          trackOpGenRef.current += 1;
+          await propagation.current;
+          await removeTrackFromImages(trackId, fromOrder, [imageId, ...tail.map((im) => im.id)]);
+        } catch (ex) {
+          if (imageIdRef.current === imageId) patchBoxes((prev) => [...prev, shown.box]);
+          throw ex;
+        }
+      },
+      redo: async () => {
+        const optimistic = makeOptimisticBox(imageId, {
+          class: payload.class,
+          box_points: payload.box_points,
+          segment_points: payload.segment_points,
+          details: payload.details,
+        });
+        patchBoxes((prev) => [...prev, optimistic]);
+        setSelectedBox(optimistic.id);
+        try {
+          const c = await api<Box>(`/api/images/${imageId}/boxes`, {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
+          idRef.id = c.id;
+          shown.box = c;
+          patchBoxes((prev) => prev.map((b) => (b.id === optimistic.id ? c : b)));
+          setSelectedBox((cur) => (cur === optimistic.id ? c.id : cur));
+          propagation.current = propagateTrackBoxes(tail, payload);
+        } catch (ex) {
+          patchBoxes((prev) => prev.filter((b) => b.id !== optimistic.id));
+          setSelectedBox((cur) => (cur === optimistic.id ? null : cur));
+          throw ex;
+        }
+      },
+    });
   };
 
   const addBox = async (points: string) => {
@@ -696,7 +871,10 @@ export default function AnnotationScreen({
       setSelectedBox(created.id);
       if (trackId) {
         setBoxTrackMode(false);
-        void propagateTrackBoxes(startFrameIdx, payload);
+        // Only frames after the start that are in the current (filtered) image list.
+        const tail = visibleImagesAfter(startFrameIdx);
+        const propagation = { current: propagateTrackBoxes(tail, payload) };
+        if (!historyApplyingRef.current) recordTrackCreateHistory(created, payload, tail, propagation);
       } else if (!historyApplyingRef.current) recordCreateHistory(created);
       if (!trackId && !onBoxesChange) onReloadBoxes();
     } catch (ex) {
@@ -749,7 +927,9 @@ export default function AnnotationScreen({
       setSelectedBox(created.id);
       if (trackId) {
         setSegmentTrackMode(false);
-        void propagateTrackBoxes(startFrameIdx, payload);
+        const tail = visibleImagesAfter(startFrameIdx);
+        const propagation = { current: propagateTrackBoxes(tail, payload) };
+        if (!historyApplyingRef.current) recordTrackCreateHistory(created, payload, tail, propagation);
       } else if (!historyApplyingRef.current) recordCreateHistory(created);
       if (!trackId && !onBoxesChange) onReloadBoxes();
     } catch (ex) {
@@ -776,7 +956,10 @@ export default function AnnotationScreen({
       if (trackId && mode === "job" && jobId != null) {
         trackOpGenRef.current += 1;
         const fromOrder = images[frameIdx]?.order_index ?? frameIdx;
-        const cacheBustIds = images.slice(frameIdx).map((im) => im.id);
+        const cacheBustIds = [
+          ...(images[frameIdx] ? [images[frameIdx].id] : []),
+          ...visibleImagesAfter(frameIdx).map((im) => im.id),
+        ];
         let trackUrl = `/api/jobs/${jobId}/delete-track-boxes`;
         if (user?.role === "admin") {
           const adminQs = new URLSearchParams();
@@ -787,7 +970,11 @@ export default function AnnotationScreen({
         }
         await api(trackUrl, {
           method: "POST",
-          body: JSON.stringify({ track_id: trackId, from_order_index: fromOrder }),
+          body: JSON.stringify({
+            track_id: trackId,
+            from_order_index: fromOrder,
+            image_ids: cacheBustIds,
+          }),
         });
         onTrackBoxesInvalidate?.(cacheBustIds);
         onTrackDeleted?.(trackId, cacheBustIds.slice(1));
@@ -806,6 +993,104 @@ export default function AnnotationScreen({
 
   deleteBoxRef.current = (id) => {
     void deleteBoxById(id);
+  };
+
+  const deleteAllBoxesOnCurrentImage = useCallback(async () => {
+    if (!current || !canEdit || isReview || user?.role !== "admin") return;
+    if (boxes.length === 0) return;
+
+    const snapshot = boxes.map(cloneBox);
+    const frameIdx = idx;
+
+    patchBoxes(() => []);
+    setSelectedBox(null);
+    setActiveBoxTagKey(null);
+    setExpandedBoxTag(null);
+    setHiddenBoxIds(new Set());
+
+    const trackIds = [
+      ...new Set(
+        snapshot.map((b) => getBoxTrackId(b.details)).filter((t): t is string => Boolean(t)),
+      ),
+    ];
+    const noTrackIds = snapshot.filter((b) => !getBoxTrackId(b.details)).map((b) => b.id);
+
+    try {
+      trackOpGenRef.current += 1;
+      await Promise.all(noTrackIds.map((id) => deleteBoxQuiet(id)));
+
+      for (const trackId of trackIds) {
+        if (mode === "job" && jobId != null) {
+          let trackUrl = `/api/jobs/${jobId}/delete-track-boxes`;
+          const adminQs = new URLSearchParams();
+          if (viewAs) adminQs.set("view_as", viewAs);
+          else adminQs.set("view_as", "annotator");
+          adminQs.set("admin_view", adminView || "annotator");
+          trackUrl += `?${adminQs.toString()}`;
+          const fromOrder = images[frameIdx]?.order_index ?? frameIdx;
+          const tailIds = visibleImagesAfter(frameIdx).map((im) => im.id);
+          const affectedIds = [current.id, ...tailIds];
+          await api(trackUrl, {
+            method: "POST",
+            body: JSON.stringify({
+              track_id: trackId,
+              from_order_index: fromOrder,
+              image_ids: affectedIds,
+            }),
+          });
+          onTrackBoxesInvalidate?.(affectedIds);
+          onTrackDeleted?.(trackId, tailIds);
+        } else {
+          const onImage = snapshot.filter((b) => getBoxTrackId(b.details) === trackId);
+          await Promise.all(onImage.map((b) => deleteBoxQuiet(b.id)));
+          await deleteTrackOnFollowingFrames(trackId, frameIdx);
+        }
+      }
+    } catch (ex) {
+      reloadBoxesFallback();
+      alert(ex instanceof Error ? ex.message : "Không xóa được box");
+    }
+  }, [
+    adminView,
+    boxes,
+    canEdit,
+    current,
+    idx,
+    images,
+    isReview,
+    jobId,
+    mode,
+    onTrackBoxesInvalidate,
+    onTrackDeleted,
+    user?.role,
+    viewAs,
+  ]);
+
+  const requestDeleteAllBoxes = useCallback(() => {
+    if (!current || !canEdit || isReview || user?.role !== "admin") return;
+    if (boxes.length === 0) return;
+    if (clearBoxesSkipConfirmRef.current) {
+      void deleteAllBoxesOnCurrentImage();
+      return;
+    }
+    setClearBoxesPromptCount(boxes.length);
+  }, [boxes.length, canEdit, current, deleteAllBoxesOnCurrentImage, isReview, user?.role]);
+
+  deleteAllBoxesRef.current = () => {
+    requestDeleteAllBoxes();
+  };
+
+  const confirmClearAllBoxes = (skipAskNext: boolean) => {
+    if (skipAskNext) {
+      setClearBoxesSkipConfirm(true);
+      try {
+        localStorage.setItem(CLEAR_ALL_BOXES_SKIP_KEY, "1");
+      } catch {
+        /* ignore */
+      }
+    }
+    setClearBoxesPromptCount(null);
+    void deleteAllBoxesOnCurrentImage();
   };
 
   const flushBoxFields = useCallback(
@@ -906,35 +1191,59 @@ export default function AnnotationScreen({
 
   goToIndexRef.current = goToIndex;
 
+  /** Shift+Delete: pass current image and move on; on a passed image, un-pass it. */
+  const toggleSkip = async () => {
+    if (!current || mode !== "job" || !canEdit || isReview) return;
+    const skip = !current.is_skipped;
+    try {
+      const updated = await api<LaImage>(`/api/images/${current.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ is_skipped: skip }),
+      });
+      onImagesChange((imgs) => imgs.map((im) => (im.id === updated.id ? updated : im)));
+      if (skip) {
+        const next = stepIndex(idx, 1);
+        prefetchIndexRef.current?.(next);
+        await goToIndex(next);
+      }
+    } catch (ex) {
+      alert(ex instanceof Error ? ex.message : "Không cập nhật được trạng thái pass");
+    }
+  };
+  toggleSkipRef.current = toggleSkip;
+
   const getSlideshowIdx = useCallback(() => hotkeyRef.current.idx, []);
   const slideshowNext = useCallback(async () => {
-    const next = Math.min(images.length - 1, hotkeyRef.current.idx + 1);
-    if (next === hotkeyRef.current.idx) return;
+    const cur = hotkeyRef.current.idx;
+    const next = stepVisibleIndex(visibleIndicesRef.current, cur, 1);
+    if (next === cur) return;
     prefetchIndexRef.current?.(next);
     await goToIndex(next);
-  }, [goToIndex, images.length]);
+  }, [goToIndex]);
+  const slideshowHasNext = useCallback(() => {
+    const cur = hotkeyRef.current.idx;
+    return stepVisibleIndex(visibleIndicesRef.current, cur, 1) !== cur;
+  }, []);
   const { playing: slideshowPlaying, toggle: toggleSlideshow, speed: slideshowSpeed, cycleSpeed: cycleSlideshowSpeed } =
-    useImageSlideshow(images.length, getSlideshowIdx, slideshowNext);
+    useImageSlideshow(images.length, getSlideshowIdx, slideshowNext, slideshowHasNext);
   slideshowToggleRef.current = toggleSlideshow;
 
   useEffect(() => {
     const el = imageListRef.current?.querySelector<HTMLElement>(`[data-img-idx="${idx}"]`);
     el?.scrollIntoView({ block: "nearest", behavior: slideshowPlaying ? "instant" : "smooth" });
-  }, [idx, slideshowPlaying]);
+  }, [idx, slideshowPlaying, imageFilter]);
 
   const selectBox = (id: number | null) => {
     if (id === selectedBox) return;
-    void (async () => {
-      if (canEdit && !isReview && selectedBox != null) {
-        const ok = await flushBoxFields(selectedBox, {
-          caption: boxCaptionDraft,
-          ocr: ocrDraft,
-          className: classDraft,
-        });
-        if (!ok) return;
-      }
-      setSelectedBox(id);
-    })();
+    const prevId = selectedBox;
+    const prevDrafts =
+      prevId != null
+        ? { caption: boxCaptionDraft, ocr: ocrDraft, className: classDraft }
+        : null;
+    setSelectedBox(id);
+    if (canEdit && !isReview && prevId != null && prevDrafts) {
+      void flushBoxFields(prevId, prevDrafts);
+    }
   };
 
   const updateSelectedTagRemove = async (boxId: number, tag: string) => {
@@ -1033,9 +1342,39 @@ export default function AnnotationScreen({
     }
   };
 
+  const rectOfBox = (b: Box) => {
+    const [xc, yc, w, h] = (b.box_points || "").split(/\s+/).map(Number);
+    return { xc, yc, w, h };
+  };
+
+  const focusBoxesByTag = (tag: string) => {
+    if (focusedBoxTag === tag) {
+      setFocusedBoxTag(null);
+      return;
+    }
+    const list = boxes.filter((b) => b.tag.includes(tag) && b.box_points);
+    setTool("hand");
+    setFocusedBoxTag(tag);
+    setFocusedMissing(false);
+    if (list.length) canvasRef.current?.focusRects(list.map(rectOfBox));
+  };
+
   const focusFromImageTag = (tag: string) => {
     setActiveImageTag(tag);
     if (tag === "Thiếu box") {
+      const miss = current?.missing_boxes ?? [];
+      if (showMissing && focusedMissing) {
+        setShowMissing(false);
+        setFocusedMissing(false);
+      } else {
+        setShowMissing(true);
+        setFocusedMissing(true);
+        setFocusedBoxTag(null);
+        if (miss.length)
+          canvasRef.current?.focusRects(
+            miss.map((m) => ({ xc: m.x_center, yc: m.y_center, w: m.w, h: m.h })),
+          );
+      }
       setFocusField(null);
       return;
     }
@@ -1051,17 +1390,14 @@ export default function AnnotationScreen({
   const focusFromBoxTag = (tag: string, boxId: number) => {
     setActiveBoxTagKey(`${boxId}:${tag}`);
     setSelectedBox(boxId);
+    setTool("hand");
+    const fb = boxes.find((b) => b.id === boxId);
+    if (fb?.box_points) canvasRef.current?.focusRects([rectOfBox(fb)]);
     const t = tag.toLowerCase();
     if (t.includes("ocr")) setFocusField("ocr");
     else if (t.includes("caption")) setFocusField("boxCaption");
     else if (t.includes("class")) setFocusField("class");
-    else if (t.includes("segment")) {
-      setTool("segment");
-      setFocusField(null);
-    } else if (t.includes("box")) {
-      setTool("box");
-      setFocusField(null);
-    } else setFocusField(null);
+    else setFocusField(null);
   };
 
   const toggleImageTag = async (tag: string) => {
@@ -1173,21 +1509,21 @@ export default function AnnotationScreen({
         <div className="anno-topbar-center">
           <div className="anno-progress">
             <span className="anno-progress-pos">
-              {idx + 1}/{images.length}
+              {progress.pos ?? "–"}/{progress.count}
             </span>
             <div className="anno-progress-track">
-              <div className="anno-progress-fill" style={{ width: `${imagePct}%` }} />
+              <div className="anno-progress-fill" style={{ width: `${progress.pct}%` }} />
               <input
                 className="anno-progress-range"
                 type="range"
                 min={0}
-                max={Math.max(0, images.length - 1)}
-                value={idx}
-                onChange={(e) => goToIndexRef.current(+e.target.value)}
+                max={progress.max}
+                value={progress.value}
+                onChange={(e) => goToIndexRef.current(progress.toIndex(+e.target.value))}
                 aria-label="Tiến trình ảnh"
               />
             </div>
-            <span className="anno-progress-pct">{imagePct}%</span>
+            <span className="anno-progress-pct">{progress.pct}%</span>
           </div>
           {headerAfterProgress}
         </div>
@@ -1195,9 +1531,21 @@ export default function AnnotationScreen({
         <div className="anno-topbar-right">
           <button
             type="button"
+            className="anno-golden-btn anno-help-btn"
+            onClick={() => {
+              blurAnnotationFields();
+              setHelpOpen(true);
+            }}
+            title="Hướng dẫn sử dụng"
+            aria-label="Hướng dẫn sử dụng"
+          >
+            <IconInfo size={15} />
+          </button>
+          <button
+            type="button"
             className="topbar-btn anno-topbar-btn"
-            onClick={() => goToIndexRef.current(Math.max(0, idx - 1))}
-            disabled={idx === 0}
+            onClick={() => goToIndexRef.current(stepIndex(idx, -1))}
+            disabled={stepIndex(idx, -1) === idx}
             title="Previous (D)"
           >
             Previous
@@ -1205,8 +1553,8 @@ export default function AnnotationScreen({
           <button
             type="button"
             className="topbar-btn anno-topbar-btn"
-            onClick={() => goToIndexRef.current(Math.min(images.length - 1, idx + 1))}
-            disabled={idx >= images.length - 1}
+            onClick={() => goToIndexRef.current(stepIndex(idx, 1))}
+            disabled={stepIndex(idx, 1) === idx}
             title="Next (F)"
           >
             Next
@@ -1220,6 +1568,17 @@ export default function AnnotationScreen({
               title={goldenMarked ? "Gỡ khỏi golden pool" : "Thêm vào golden pool"}
             >
               <IconDiamond size={14} />
+            </button>
+          )}
+          {user?.role === "admin" && !isReview && (
+            <button
+              type="button"
+              className="topbar-btn anno-topbar-btn anno-clear-boxes-btn"
+              disabled={!canEdit || boxes.length === 0}
+              onClick={() => requestDeleteAllBoxes()}
+              title="Xóa hết box ảnh này (A)"
+            >
+              <IconTrash size={14} />
             </button>
           )}
           {showSubmit && (
@@ -1264,28 +1623,48 @@ export default function AnnotationScreen({
                 disabled={images.length <= 1}
               />
             ) : null}
-            <div className="panel-section-title">Images</div>
+            <AnnoImageSearch
+              value={imageFilter}
+              onChange={setImageFilter}
+              matchCount={visibleImageEntries.length}
+              totalCount={images.length}
+            />
           </div>
           <div className="anno-image-list pretty-scroll" ref={imageListRef}>
-            {images.map((im, i) => (
+            {visibleImageEntries.map((entry) => (
               <AnnoImageListItem
-                key={im.id}
-                index={i}
-                name={im.filename || im.image_source.split("/").pop() || `image-${im.id}`}
-                status={im.status}
-                active={i === idx}
-                onClick={() => goToIndexRef.current(i)}
+                key={entry.im.id}
+                index={entry.index}
+                imageId={entry.im.id}
+                name={entry.name}
+                status={entry.im.status}
+                skipped={entry.im.is_skipped}
+                active={entry.index === idx}
+                onClick={() => goToIndexRef.current(entry.index)}
               />
             ))}
+            {!visibleImageEntries.length ? (
+              <p className="anno-image-list-empty">Không có ảnh nào khớp</p>
+            ) : null}
           </div>
         </aside>
 
         <div
           className="canvas-panel"
-          onContextMenu={(e) => {
-            if (!selectedBox) return;
-            e.preventDefault();
-            setBoxContextMenu({ x: e.clientX, y: e.clientY });
+          onMouseDown={(e) => {
+            const onCanvas = (e.target as HTMLElement).tagName === "CANVAS";
+            canvasClickStartRef.current =
+              onCanvas && e.button === 0 ? { x: e.clientX, y: e.clientY } : null;
+          }}
+          onMouseUp={(e) => {
+            // A plain left click (no drag) on a box opens the inline caption / OCR editor.
+            const start = canvasClickStartRef.current;
+            canvasClickStartRef.current = null;
+            if (!start || e.button !== 0 || tool !== "hand") return;
+            if (!canEdit || isReview || selectedBox == null) return;
+            if (!showBoxCaption && !showOcr) return;
+            if (Math.hypot(e.clientX - start.x, e.clientY - start.y) >= 4) return;
+            setBoxEditPos({ x: e.clientX, y: e.clientY });
           }}
         >
           <div className="canvas-stage-wrap">
@@ -1298,56 +1677,74 @@ export default function AnnotationScreen({
               tool={tool}
               readOnly={!canEdit || Boolean(isReview)}
               classOrder={taskClasses}
+              classColors={taskClassColors}
               defaultClass={drawClass()}
               hiddenBoxIds={hiddenBoxIds}
+              missingBoxes={showMissing ? current.missing_boxes : undefined}
+              highlightMissing={focusedMissing}
+              highlightIds={focusedBoxTag ? new Set(boxes.filter((b) => b.tag.includes(focusedBoxTag)).map((b) => b.id)) : undefined}
               onSelect={selectBox}
               onCreateBox={addBox}
               onCreateSegment={addSegment}
               onUpdateBox={updateBoxGeometry}
             />
+            {!!current.missing_boxes?.length && (
+              <div className="missing-legend" title="Phím M để bật/tắt">
+                <i /> Vàng: model có, GT thiếu ({current.missing_boxes.length}) · {showMissing ? "M để ẩn" : "M để hiện"}
+              </div>
+            )}
+            {current.is_skipped && (
+              <div className="anno-skip-badge" title="Ảnh đã pass — không export. Shift+Delete để bỏ pass.">
+                PASS · Shift+Delete để bỏ pass
+              </div>
+            )}
             <div className="anno-float-tools">
-              <button
-                type="button"
-                className={`anno-float-btn ${tool === "box" ? "active" : ""} ${boxTrackMode ? "track-on" : ""}`}
-                onClick={() => {
-                  blurAnnotationFields();
-                  setTool("box");
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  if (!canEdit || isReview) return;
-                  setBoxTrackMode((v) => !v);
-                }}
-                disabled={!canEdit || Boolean(isReview)}
-                title={
-                  boxTrackMode
-                    ? "Box (B) — track BẬT: copy box sang các frame sau. Alt+B tắt track. Chuột phải: bật/tắt track."
-                    : "Box (B). Alt+B bật/tắt track. Chuột phải: bật/tắt track."
-                }
-              >
-                <IconBox size={14} />
-              </button>
-              <button
-                type="button"
-                className={`anno-float-btn ${tool === "segment" ? "active" : ""} ${segmentTrackMode ? "track-on" : ""}`}
-                onClick={() => {
-                  blurAnnotationFields();
-                  setTool("segment");
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  if (!canEdit || isReview) return;
-                  setSegmentTrackMode((v) => !v);
-                }}
-                disabled={!canEdit || Boolean(isReview)}
-                title={
-                  segmentTrackMode
-                    ? "Segment (S) — track BẬT. Alt+S tắt track. Enter đóng (≥3 điểm)."
-                    : "Segment (S) — Enter đóng (≥3 điểm). Alt+S bật/tắt track."
-                }
-              >
-                <IconSegment size={14} />
-              </button>
+              {showBoxTool && (
+                <button
+                  type="button"
+                  className={`anno-float-btn ${tool === "box" ? "active" : ""} ${boxTrackMode ? "track-on" : ""}`}
+                  onClick={() => {
+                    blurAnnotationFields();
+                    setTool("box");
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    if (!canEdit || isReview) return;
+                    setBoxTrackMode((v) => !v);
+                  }}
+                  disabled={!canEdit || Boolean(isReview)}
+                  title={
+                    boxTrackMode
+                      ? "Box (B) — track BẬT: copy box sang các frame sau (theo danh sách đang lọc). Alt+B tắt track. Chuột phải: bật/tắt track."
+                      : "Box (B). Alt+B bật/tắt track. Chuột phải: bật/tắt track."
+                  }
+                >
+                  <IconBox size={14} />
+                </button>
+              )}
+              {showSegmentTool && (
+                <button
+                  type="button"
+                  className={`anno-float-btn ${tool === "segment" ? "active" : ""} ${segmentTrackMode ? "track-on" : ""}`}
+                  onClick={() => {
+                    blurAnnotationFields();
+                    setTool("segment");
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    if (!canEdit || isReview) return;
+                    setSegmentTrackMode((v) => !v);
+                  }}
+                  disabled={!canEdit || Boolean(isReview)}
+                  title={
+                    segmentTrackMode
+                      ? "Segment (S) — track BẬT. Alt+S tắt track. Enter đóng (≥3 điểm)."
+                      : "Segment (S) — Enter đóng (≥3 điểm). Alt+S bật/tắt track."
+                  }
+                >
+                  <IconSegment size={14} />
+                </button>
+              )}
               <button
                 type="button"
                 className={`anno-float-btn ${tool === "hand" ? "active" : ""}`}
@@ -1355,70 +1752,84 @@ export default function AnnotationScreen({
                   blurAnnotationFields();
                   setTool("hand");
                 }}
-                title="Hand (H) — kéo/chỉnh box & segment; Ctrl+kéo pan; Shift+click chọn box phía dưới; double-click fit ảnh 100%"
+                title="Hand (H) — kéo/chỉnh box & segment; chuột phải kéo để di ảnh; Shift+click chọn box phía dưới; double-click fit ảnh 100%"
               >
                 <IconHand size={14} />
               </button>
             </div>
           </div>
 
-          <footer className="anno-fields">
-            <div className={`anno-field anno-field-oneline ${focusField === "imageCaption" ? "focused" : ""}`}>
-              <label>Image caption</label>
-              <textarea
-                ref={imageCaptionRef}
-                rows={1}
-                className="anno-oneline-input pretty-scroll"
-                lang="vi"
-                value={imageCaptionDraft}
-                placeholder={
-                  !canEdit || isReview ? "Không thể chỉnh sửa" : "Nhập image caption..."
-                }
-                disabled={!canEdit || Boolean(isReview)}
-                onFocus={() => setFocusField("imageCaption")}
-                onChange={(e) => setImageCaptionDraft(e.target.value)}
-              />
-            </div>
-            <div className={`anno-field anno-field-oneline ${focusField === "boxCaption" ? "focused" : ""}`}>
-              <label>Box caption</label>
-              <textarea
-                ref={boxCaptionRef}
-                rows={1}
-                className="anno-oneline-input pretty-scroll"
-                lang="vi"
-                value={boxCaptionDraft}
-                placeholder={
-                  !selected
-                    ? "Chọn box"
-                    : !canEdit || isReview
-                      ? "Không thể chỉnh sửa"
-                      : "Nhập box caption..."
-                }
-                disabled={!selected || !canEdit || Boolean(isReview)}
-                onFocus={() => setFocusField("boxCaption")}
-                onChange={(e) => setBoxCaptionDraft(e.target.value)}
-              />
-            </div>
-            <div className={`anno-field anno-field-oneline ${focusField === "ocr" ? "focused" : ""}`}>
-              <label>OCR text</label>
-              <textarea
-                ref={ocrRef}
-                rows={1}
-                className="anno-oneline-input pretty-scroll"
-                lang="vi"
-                value={ocrDraft}
-                placeholder={
-                  !selected
-                    ? "Chọn box"
-                    : !canEdit || isReview
-                      ? "Không thể chỉnh sửa"
-                      : "Nhập OCR..."
-                }
-                disabled={!selected || !canEdit || Boolean(isReview)}
-                onFocus={() => setFocusField("ocr")}
-                onChange={(e) => setOcrDraft(e.target.value)}
-              />
-            </div>
+          <footer
+            className="anno-fields"
+            style={
+              {
+                "--anno-field-cols":
+                  1 + Number(showImageCaption) + Number(showBoxCaption) + Number(showOcr),
+              } as CSSProperties
+            }
+          >
+            {showImageCaption && (
+              <div className={`anno-field anno-field-oneline ${focusField === "imageCaption" ? "focused" : ""}`}>
+                <label>Image caption</label>
+                <textarea
+                  ref={imageCaptionRef}
+                  rows={1}
+                  className="anno-oneline-input pretty-scroll"
+                  lang="vi"
+                  value={imageCaptionDraft}
+                  placeholder={
+                    !canEdit || isReview ? "Không thể chỉnh sửa" : "Nhập image caption..."
+                  }
+                  disabled={!canEdit || Boolean(isReview)}
+                  onFocus={() => setFocusField("imageCaption")}
+                  onChange={(e) => setImageCaptionDraft(e.target.value)}
+                />
+              </div>
+            )}
+            {showBoxCaption && (
+              <div className={`anno-field anno-field-oneline ${focusField === "boxCaption" ? "focused" : ""}`}>
+                <label>Box caption</label>
+                <textarea
+                  ref={boxCaptionRef}
+                  rows={1}
+                  className="anno-oneline-input pretty-scroll"
+                  lang="vi"
+                  value={boxCaptionDraft}
+                  placeholder={
+                    !selected
+                      ? "Chọn box"
+                      : !canEdit || isReview
+                        ? "Không thể chỉnh sửa"
+                        : "Nhập box caption..."
+                  }
+                  disabled={!selected || !canEdit || Boolean(isReview)}
+                  onFocus={() => setFocusField("boxCaption")}
+                  onChange={(e) => setBoxCaptionDraft(e.target.value)}
+                />
+              </div>
+            )}
+            {showOcr && (
+              <div className={`anno-field anno-field-oneline ${focusField === "ocr" ? "focused" : ""}`}>
+                <label>OCR text</label>
+                <textarea
+                  ref={ocrRef}
+                  rows={1}
+                  className="anno-oneline-input pretty-scroll"
+                  lang="vi"
+                  value={ocrDraft}
+                  placeholder={
+                    !selected
+                      ? "Chọn box"
+                      : !canEdit || isReview
+                        ? "Không thể chỉnh sửa"
+                        : "Nhập OCR..."
+                  }
+                  disabled={!selected || !canEdit || Boolean(isReview)}
+                  onFocus={() => setFocusField("ocr")}
+                  onChange={(e) => setOcrDraft(e.target.value)}
+                />
+              </div>
+            )}
             <div className={`anno-field anno-field-class ${focusField === "class" ? "focused" : ""}`}>
               <label>Class</label>
               {selected ? (
@@ -1428,6 +1839,7 @@ export default function AnnotationScreen({
                   disabled={!canEdit || Boolean(isReview)}
                   placeholder="Class..."
                   classIndex={classIndex}
+                  classColors={taskClassColors}
                   onChange={(c) => {
                     setClassDraft(c);
                     if (selectedBox && canEdit && !isReview) {
@@ -1449,61 +1861,65 @@ export default function AnnotationScreen({
         </div>
 
         <aside className="annotate-panel right">
-          <div className="anno-panel-card anno-fixed-boxes">
-            <div className="panel-section-title anno-section-title-row">
-              <span className="anno-section-title-with-icon">
-                <IconBox size={13} />
-                Boxes ({plainBoxes.length})
-              </span>
-              <button
-                type="button"
-                className={`anno-vis-btn ${allPlainHidden ? "off" : ""}`}
-                title={allPlainHidden ? "Hiện tất cả box" : "Ẩn tất cả box"}
-                disabled={plainBoxes.length === 0}
-                onClick={() => toggleListVisible(plainBoxes.map((b) => b.id), !allPlainHidden)}
-              >
-                {allPlainHidden ? <IconEyeOff size={13} /> : <IconEye size={13} />}
-              </button>
+          {showBoxTool && (
+            <div className="anno-panel-card anno-fixed-boxes">
+              <div className="panel-section-title anno-section-title-row">
+                <span className="anno-section-title-with-icon">
+                  <IconBox size={13} />
+                  Boxes ({plainBoxes.length})
+                </span>
+                <button
+                  type="button"
+                  className={`anno-vis-btn ${allPlainHidden ? "off" : ""}`}
+                  title={allPlainHidden ? "Hiện tất cả box" : "Ẩn tất cả box"}
+                  disabled={plainBoxes.length === 0}
+                  onClick={() => toggleListVisible(plainBoxes.map((b) => b.id), !allPlainHidden)}
+                >
+                  {allPlainHidden ? <IconEyeOff size={13} /> : <IconEye size={13} />}
+                </button>
+              </div>
+              <AnnoShapeList
+                items={plainBoxes}
+                kind="box"
+                selectedId={selectedBox}
+                hiddenIds={hiddenBoxIds}
+                colorOf={colorOf}
+                onSelect={selectBox}
+                onToggleVisible={toggleBoxVisible}
+                listRef={boxListRef}
+              />
             </div>
-            <AnnoShapeList
-              items={plainBoxes}
-              kind="box"
-              selectedId={selectedBox}
-              hiddenIds={hiddenBoxIds}
-              colorOf={colorOf}
-              onSelect={selectBox}
-              onToggleVisible={toggleBoxVisible}
-              listRef={boxListRef}
-            />
-          </div>
+          )}
 
-          <div className="anno-panel-card anno-fixed-segments">
-            <div className="panel-section-title anno-section-title-row">
-              <span className="anno-section-title-with-icon">
-                <IconSegment size={13} />
-                Segments ({segmentBoxes.length})
-              </span>
-              <button
-                type="button"
-                className={`anno-vis-btn ${allSegmentsHidden ? "off" : ""}`}
-                title={allSegmentsHidden ? "Hiện tất cả segment" : "Ẩn tất cả segment"}
-                disabled={segmentBoxes.length === 0}
-                onClick={() => toggleListVisible(segmentBoxes.map((b) => b.id), !allSegmentsHidden)}
-              >
-                {allSegmentsHidden ? <IconEyeOff size={13} /> : <IconEye size={13} />}
-              </button>
+          {showSegmentTool && (
+            <div className="anno-panel-card anno-fixed-segments">
+              <div className="panel-section-title anno-section-title-row">
+                <span className="anno-section-title-with-icon">
+                  <IconSegment size={13} />
+                  Segments ({segmentBoxes.length})
+                </span>
+                <button
+                  type="button"
+                  className={`anno-vis-btn ${allSegmentsHidden ? "off" : ""}`}
+                  title={allSegmentsHidden ? "Hiện tất cả segment" : "Ẩn tất cả segment"}
+                  disabled={segmentBoxes.length === 0}
+                  onClick={() => toggleListVisible(segmentBoxes.map((b) => b.id), !allSegmentsHidden)}
+                >
+                  {allSegmentsHidden ? <IconEyeOff size={13} /> : <IconEye size={13} />}
+                </button>
+              </div>
+              <AnnoShapeList
+                items={segmentBoxes}
+                kind="segment"
+                selectedId={selectedBox}
+                hiddenIds={hiddenBoxIds}
+                colorOf={colorOf}
+                onSelect={selectBox}
+                onToggleVisible={toggleBoxVisible}
+                listRef={segmentListRef}
+              />
             </div>
-            <AnnoShapeList
-              items={segmentBoxes}
-              kind="segment"
-              selectedId={selectedBox}
-              hiddenIds={hiddenBoxIds}
-              colorOf={colorOf}
-              onSelect={selectBox}
-              onToggleVisible={toggleBoxVisible}
-              listRef={segmentListRef}
-            />
-          </div>
+          )}
 
           <div className="anno-panel-card anno-fixed-classes">
             <div className="panel-section-title">Task classes</div>
@@ -1572,7 +1988,12 @@ export default function AnnotationScreen({
                     key={t}
                     role="button"
                     tabIndex={0}
-                    className={`anno-chip with-x anno-chip-clickable ${activeImageTag === t ? "active" : ""}`}
+                    title={t === "Thiếu box" && current.missing_boxes?.length ? "Bấm để ẩn/hiện box thiếu (phím M)" : undefined}
+                    className={`anno-chip with-x anno-chip-clickable ${
+                      t === "Thiếu box" && current.missing_boxes?.length
+                        ? showMissing ? "active" : ""
+                        : activeImageTag === t ? "active" : ""
+                    }`}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).closest(".anno-chip-x")) return;
                       focusFromImageTag(t);
@@ -1626,6 +2047,21 @@ export default function AnnotationScreen({
 
           <div className="anno-panel-card anno-fixed-box-tags">
             <div className="panel-section-title">Box tags</div>
+            {boxTagEntries.length > 0 && (
+              <div className="anno-chip-row" style={{ marginBottom: "0.4rem" }}>
+                {Array.from(new Set(boxTagEntries.map((e) => e.tag))).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={`anno-chip anno-chip-clickable ${focusedBoxTag === t ? "active" : ""}`}
+                    title="Bấm để focus tất cả box của lỗi này"
+                    onClick={() => focusBoxesByTag(t)}
+                  >
+                    {t} ({boxTagEntries.filter((e) => e.tag === t).length})
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="anno-box-tag-list pretty-scroll">
               {boxTagEntries.length === 0 && <span className="anno-muted">—</span>}
               {boxTagEntries.map((e) => {
@@ -1689,35 +2125,73 @@ export default function AnnotationScreen({
         </aside>
       </div>
 
-      {boxContextMenu && (
+      {boxEditPos && selected && (showBoxCaption || showOcr) && (
         <div
-          className="anno-context-menu"
-          style={{ left: boxContextMenu.x, top: boxContextMenu.y }}
-          role="menu"
+          className="anno-box-pop"
+          style={{
+            left: Math.max(8, Math.min(boxEditPos.x + 14, window.innerWidth - 300)),
+            top: Math.max(8, Math.min(boxEditPos.y + 14, window.innerHeight - 190)),
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter" || e.shiftKey) return;
+            e.preventDefault();
+            (e.target as HTMLElement).blur();
+            setBoxEditPos(null);
+            void flushSave();
+          }}
         >
-          <button
-            type="button"
-            className="anno-context-menu-item"
-            role="menuitem"
-            onClick={() => {
-              setFocusField("boxCaption");
-              setBoxContextMenu(null);
-            }}
-          >
-            Box caption <kbd>C</kbd>
-          </button>
-          <button
-            type="button"
-            className="anno-context-menu-item"
-            role="menuitem"
-            onClick={() => {
-              setFocusField("ocr");
-              setBoxContextMenu(null);
-            }}
-          >
-            OCR text <kbd>O</kbd>
-          </button>
+          {showBoxCaption && (
+            <label>
+              <span>
+                Box caption <kbd>C</kbd>
+              </span>
+              <textarea
+                ref={popCaptionRef}
+                rows={2}
+                className="anno-oneline-input pretty-scroll"
+                lang="vi"
+                value={boxCaptionDraft}
+                placeholder="Nhập box caption..."
+                onFocus={() => setFocusField("boxCaption")}
+                onChange={(e) => setBoxCaptionDraft(e.target.value)}
+              />
+            </label>
+          )}
+          {showOcr && (
+            <label>
+              <span>
+                OCR text <kbd>O</kbd>
+              </span>
+              <textarea
+                ref={popOcrRef}
+                rows={2}
+                className="anno-oneline-input pretty-scroll"
+                lang="vi"
+                value={ocrDraft}
+                placeholder="Nhập OCR..."
+                onFocus={() => setFocusField("ocr")}
+                onChange={(e) => setOcrDraft(e.target.value)}
+              />
+            </label>
+          )}
+          <p className="anno-box-pop-hint">Enter lưu · Shift+Enter xuống dòng · Esc đóng</p>
         </div>
+      )}
+
+      {helpOpen && (
+        <AnnoHelpModal
+          enabledTools={enabledTools}
+          isAdmin={user?.role === "admin"}
+          onClose={() => setHelpOpen(false)}
+        />
+      )}
+
+      {clearBoxesPromptCount != null && (
+        <ClearAllBoxesModal
+          boxCount={clearBoxesPromptCount}
+          onCancel={() => setClearBoxesPromptCount(null)}
+          onConfirm={confirmClearAllBoxes}
+        />
       )}
     </div>
   );

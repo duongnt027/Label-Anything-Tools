@@ -22,11 +22,11 @@ function parseBox(box_points: string) {
 
 function paddedView(box_points: string) {
   const { xc, yc, w, h } = parseBox(box_points);
-  const ww = Math.min(1, Math.max(0.001, w * CROP_PAD));
-  const hh = Math.min(1, Math.max(0.001, h * CROP_PAD));
-  const left = Math.max(0, Math.min(1 - ww, xc - ww / 2));
-  const top = Math.max(0, Math.min(1 - hh, yc - hh / 2));
-  return { xc: left + ww / 2, yc: top + hh / 2, w: ww, h: hh, box: { xc, yc, w, h } };
+  const shortSide = Math.min(w, h);
+  const side = Math.min(1, Math.max(0.001, shortSide * CROP_PAD));
+  const left = Math.max(0, Math.min(1 - side, xc - side / 2));
+  const top = Math.max(0, Math.min(1 - side, yc - side / 2));
+  return { xc: left + side / 2, yc: top + side / 2, w: side, h: side, box: { xc, yc, w, h } };
 }
 
 function parseSegment(segment_points: string): { x: number; y: number }[] {
@@ -61,7 +61,7 @@ function BoxOverlay({
   const segs = useMemo(() => parseSegment(segment_points || ""), [segment_points]);
   const view = useMemo(() => paddedView(box_points), [box_points]);
   const W = compact ? 110 : 214;
-  const H = compact ? 88 : 170;
+  const H = W;
 
   useEffect(() => {
     const canvas = canvasRef.current;

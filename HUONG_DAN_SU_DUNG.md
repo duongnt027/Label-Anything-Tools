@@ -60,7 +60,7 @@ Hệ thống chuyển tới dashboard theo role: admin → task dashboard; annot
 
 **Mount (dataset lớn, khuyến nghị):**
 
-- Duyệt cây thư mục dưới `STORAGE_ROOT` (ví dụ `sample_images/test`).
+- Duyệt cây thư mục dưới `STORAGE_ROOT` (ví dụ `mapping_data/test`).
 - Chỉ **file ảnh trực tiếp** trong thư mục đã chọn; hệ thống **tham chiếu** path, không copy.
 
 **Upload ZIP:**

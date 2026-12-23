@@ -17,7 +17,7 @@ docker compose up --build
 - API: http://localhost:8001/api/health  
 - PostgreSQL host: `localhost:5433`
 
-Ảnh mẫu: mount thư mục `./sample_images` vào `STORAGE_ROOT/sample_images`. Khi tạo task, điền folder `sample_images`.
+Ảnh mẫu: mount thư mục `./mapping_data` vào `STORAGE_ROOT/mapping_data`. Khi tạo task, điền folder `mapping_data`.
 
 ### Production & ~10k concurrent (edge)
 

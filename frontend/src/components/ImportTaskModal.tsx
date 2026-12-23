@@ -3,6 +3,12 @@ import { ModalBusyOverlay } from "./ModalBusyOverlay";
 import { ImportTaskFileDropZone } from "./ImportTaskFileDropZone";
 import { useImportTaskDropCapture } from "./useZipDropCapture";
 
+export type ImportTaskResult = {
+  updated?: number;
+  total?: number;
+  skipped?: number;
+};
+
 export function ImportTaskModal({
   taskId,
   onClose,
@@ -10,7 +16,7 @@ export function ImportTaskModal({
 }: {
   taskId: string;
   onClose: () => void;
-  onImported: () => void;
+  onImported: (result: ImportTaskResult) => void;
 }) {
   const [file, setFile] = useState<File | null>(null);
   const [err, setErr] = useState("");
@@ -44,7 +50,8 @@ export function ImportTaskModal({
         const j = await r.json().catch(() => ({}));
         throw new Error(typeof j.detail === "string" ? j.detail : "Import thất bại");
       }
-      onImported();
+      const result = (await r.json()) as ImportTaskResult;
+      onImported(result);
       onClose();
     } catch (ex) {
       setErr(ex instanceof Error ? ex.message : String(ex));
@@ -91,8 +98,8 @@ export function ImportTaskModal({
             </div>
           </div>
           <p className="field-hint">
-            ZIP export (<code>annos.json</code> + <code>images/</code>) hoặc chỉ <code>annos.json</code>. Khớp ảnh theo tên
-            file.
+            ZIP export (<code>annos.json</code> + <code>images/</code>) hoặc file JSON (vd.{" "}
+            <code>data1.json</code>). Khớp ảnh theo tên file trong trường <code>path</code>.
           </p>
         </div>
 

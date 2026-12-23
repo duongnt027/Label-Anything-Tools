@@ -11,7 +11,18 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Box, Image, Job, JobState, LogAction, LogTargetType, Task, User, UserRole
+from app.models import (
+    ANNOTATION_TOOLS,
+    Box,
+    Image,
+    Job,
+    JobState,
+    LogAction,
+    LogTargetType,
+    Task,
+    User,
+    UserRole,
+)
 from app.services.jobs import count_job_images, task_stats, touch_job_lock, write_log
 from app.services.status import derive_image_status
 
@@ -111,6 +122,24 @@ def list_mount_folder_images(folder: Path) -> list[tuple[str, str]]:
         if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS:
             items.append((str(p), p.name))
     return items
+
+
+def discover_mount_annotation_items(folder: Path) -> list[dict] | None:
+    """Load annos.json / data*.json from mounted folder or its parent (e.g. vpp/data1.json + vpp/images/)."""
+    search_dirs = [folder]
+    if folder.parent != folder:
+        search_dirs.append(folder.parent)
+    for directory in search_dirs:
+        for name in ("annos.json", "data1.json", "data.json"):
+            path = directory / name
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                return normalize_annotation_items(data)
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return None
 
 
 def _normalize_zip_entry(name: str) -> str:
@@ -324,12 +353,15 @@ def image_source_rel_from_abs(abs_path: Path) -> str:
 
 
 def bbox_dict_to_box_points(b: dict) -> str:
-    """Import: x_center, y_center, w, h (normalized). Legacy x,y + coord still supported."""
+    """Import normalized boxes as x_center y_center w h (app storage format).
+
+    Accepts x_center/y_center, or x/y (YOLO-style center) with optional coord=top_left.
+    """
     w = float(b.get("w", 0) or 0)
     h = float(b.get("h", 0) or 0)
     if "x_center" in b or "y_center" in b:
-        xc = float(b.get("x_center", 0) or 0)
-        yc = float(b.get("y_center", 0) or 0)
+        xc = float(b.get("x_center", b.get("x", 0)) or 0)
+        yc = float(b.get("y_center", b.get("y", 0)) or 0)
     else:
         x = float(b.get("x", 0) or 0)
         y = float(b.get("y", 0) or 0)
@@ -338,6 +370,7 @@ def bbox_dict_to_box_points(b: dict) -> str:
             xc = x + w / 2.0
             yc = y + h / 2.0
         else:
+            # Default: x,y are normalized center (YOLO / data1.json export format).
             xc, yc = x, y
     return f"{xc} {yc} {w} {h}"
 
@@ -428,13 +461,140 @@ def _annotation_basename_keys(name: str) -> list[str]:
     return [base] if base else []
 
 
-def _annotation_item_lookup_keys(item: dict) -> list[str]:
+def _register_image_path_keys(
+    img: Image,
+    *,
+    by_source: dict[str, Image],
+    by_name: dict[str, list[Image]],
+) -> None:
+    src = str(img.image_source).replace("\\", "/").lower().strip("/")
+    if not src:
+        return
+    by_source[src] = img
+    base = Path(src).name.lower()
+    if base:
+        by_name.setdefault(base, []).append(img)
+    parts = [p for p in src.split("/") if p]
+    for n in range(1, len(parts) + 1):
+        tail = "/".join(parts[-n:])
+        by_source.setdefault(tail, img)
+
+
+def _path_keys_from_item(item: dict) -> list[str]:
+    """Path-only lookup keys (basename + path tails). Ignores item id."""
     keys: list[str] = []
-    for field in ("path", "image_filename", "filename", "file", "image"):
+    seen: set[str] = set()
+    for field in ("path", "image_filename", "filename", "file", "image", "image_path"):
         val = item.get(field)
-        if val:
-            keys.extend(_annotation_basename_keys(str(val)))
+        if not val:
+            continue
+        raw = str(val).replace("\\", "/").strip().lower().strip("/")
+        if not raw:
+            continue
+        candidates = [Path(raw).name, raw]
+        if raw.startswith("/data/storage/"):
+            candidates.append(raw[len("/data/storage/") :].strip("/"))
+        idx = raw.find("tasks/")
+        if idx >= 0:
+            candidates.append(raw[idx:])
+        for marker in ("mapping_data/", "sample_images/"):
+            idx = raw.find(marker)
+            if idx >= 0:
+                candidates.append(raw[idx:])
+        parts = [p for p in raw.split("/") if p]
+        for n in range(2, len(parts) + 1):
+            candidates.append("/".join(parts[-n:]))
+        for candidate in candidates:
+            c = candidate.strip("/")
+            if c and c not in seen:
+                seen.add(c)
+                keys.append(c)
     return keys
+
+
+def _resolve_image_for_item(
+    item: dict,
+    *,
+    images: list[Image],
+    by_source: dict[str, Image],
+    by_name: dict[str, list[Image]],
+) -> Image | None:
+    keys = _path_keys_from_item(item)
+    if not keys:
+        return None
+
+    matched: list[Image] = []
+    seen_ids: set[int] = set()
+
+    for key in keys:
+        src_hit = by_source.get(key)
+        if src_hit and src_hit.id not in seen_ids:
+            matched.append(src_hit)
+            seen_ids.add(src_hit.id)
+        for img in by_name.get(key, []):
+            if img.id not in seen_ids:
+                matched.append(img)
+                seen_ids.add(img.id)
+
+    if not matched:
+        for img in images:
+            src = img.image_source.replace("\\", "/").lower().strip("/")
+            for key in keys:
+                base = Path(key).name
+                if (
+                    src == key
+                    or src.endswith("/" + key)
+                    or (base and src.endswith("/" + base))
+                    or (len(key) > 1 and src.endswith(key))
+                ):
+                    if img.id not in seen_ids:
+                        matched.append(img)
+                        seen_ids.add(img.id)
+                    break
+
+    if len(matched) == 1:
+        return matched[0]
+    if len(matched) > 1:
+        job_hits = [img for img in matched if img.job_id is not None]
+        if len(job_hits) == 1:
+            return job_hits[0]
+    return None
+
+
+def _clear_image_annotations(db: Session, img: Image, modifier_id: int) -> None:
+    db.query(Box).filter(Box.img_id == img.id).delete(synchronize_session=False)
+    img.tag = []
+    img.modifier_id = modifier_id
+
+
+def _replace_image_annotations(
+    db: Session,
+    img: Image,
+    item: dict,
+    modifier_id: int,
+    class_names: list[str],
+    existing_lower: set[str],
+) -> None:
+    _clear_image_annotations(db, img, modifier_id)
+    if "caption" in item:
+        img.caption = item.get("caption")
+    for b in _bboxes_from_annotation_item(item):
+        cls = (b.get("class") or "").strip()
+        if cls and cls.lower() not in existing_lower:
+            class_names.append(cls)
+            existing_lower.add(cls.lower())
+        db.add(
+            Box(
+                img_id=img.id,
+                is_golden=img.is_golden,
+                modifier_id=modifier_id,
+                class_=cls,
+                box_points=bbox_dict_to_box_points(b),
+                segment_points=" ".join(str(v) for v in b.get("segment", [])),
+                ocr_text=b.get("ocr", "") or "",
+                caption=b.get("caption", "") or "",
+            )
+        )
 
 
 def _bboxes_from_annotation_item(item: dict) -> list:
@@ -650,6 +810,7 @@ def export_task_zip(
     include_images: bool = False,
     include_rejected: bool | None = None,
     job_ids: list[int] | None = None,
+    include_skipped: bool = False,
 ) -> tuple[bytes, str]:
     visibility = (box_visibility or "all").lower()
     if include_rejected is not None and box_visibility == "all":
@@ -658,6 +819,8 @@ def export_task_zip(
         visibility = "all"
 
     q = db.query(Image).filter(Image.task_id == task_id, Image.job_id.isnot(None))
+    if not include_skipped:
+        q = q.filter(Image.is_skipped.is_(False))
     if job_ids:
         q = q.filter(Image.job_id.in_(job_ids))
     images = q.order_by(Image.id).all()
@@ -674,6 +837,8 @@ def export_task_zip(
             "caption": img.caption,
             "bboxes": bboxes,
         }
+        if img.is_skipped:
+            entry["is_skipped"] = True
         rows.append((entry, storage_path(img.image_source)))
 
     if job_ids and len(job_ids) == 1:
@@ -740,51 +905,36 @@ def apply_task_json_by_filename(
     *,
     image_lookup: dict[str, Image] | None = None,
 ) -> int:
-    """Apply export-format JSON entries; match images by basename (case-insensitive)."""
-    by_name: dict[str, Image] = {}
+    """Apply export-format JSON; match images by path/filename only. Replace matched images."""
+    images: list[Image] = []
     if image_lookup:
-        by_name.update(image_lookup)
+        images = list({img.id: img for img in image_lookup.values()}.values())
     else:
         images = db.query(Image).filter(Image.task_id == task.id).all()
-        for img in images:
-            by_name[Path(img.image_source).name.lower()] = img
+
+    by_name: dict[str, list[Image]] = {}
+    by_source: dict[str, Image] = {}
+    for img in images:
+        _register_image_path_keys(img, by_source=by_source, by_name=by_name)
+
     class_names: list[str] = list(task.classes or [])
     existing_lower = {c.lower() for c in class_names}
     updated = 0
 
     for item in items:
-        img = None
-        for key in _annotation_item_lookup_keys(item):
-            img = by_name.get(key)
-            if img:
-                break
+        img = _resolve_image_for_item(
+            item,
+            images=images,
+            by_source=by_source,
+            by_name=by_name,
+        )
         if not img:
             continue
-        if "caption" in item:
-            img.caption = item.get("caption")
-        img.modifier_id = modifier_id
-        for box in list(img.boxes):
-            db.delete(box)
-        for b in _bboxes_from_annotation_item(item):
-            cls = (b.get("class") or "").strip()
-            if cls and cls.lower() not in existing_lower:
-                class_names.append(cls)
-                existing_lower.add(cls.lower())
-            db.add(
-                Box(
-                    img_id=img.id,
-                    is_golden=img.is_golden,
-                    modifier_id=modifier_id,
-                    class_=cls,
-                    box_points=bbox_dict_to_box_points(b),
-                    segment_points=" ".join(str(v) for v in b.get("segment", [])),
-                    ocr_text=b.get("ocr", "") or "",
-                    caption=b.get("caption", "") or "",
-                )
-            )
+        _replace_image_annotations(db, img, item, modifier_id, class_names, existing_lower)
         updated += 1
 
     task.classes = class_names
+    db.flush()
     return updated
 
 
@@ -795,12 +945,19 @@ def import_task_json(db: Session, task_id: int, items: list[dict], modifier_id: 
     return apply_task_json_by_filename(db, task, items, modifier_id)
 
 
+def task_enabled_tools(task: Task | None) -> list[str]:
+    if task is None or task.enabled_tools is None:
+        return list(ANNOTATION_TOOLS)
+    return [t for t in ANNOTATION_TOOLS if t in task.enabled_tools]
+
+
 def image_to_dict(img: Image) -> dict:
     return {
         "id": img.id,
         "task_id": img.task_id,
         "job_id": img.job_id,
         "is_golden": img.is_golden,
+        "is_skipped": bool(img.is_skipped),
         "image_source": img.image_source,
         "filename": Path(img.image_source).name,
         "order_index": img.order_index,
@@ -808,6 +965,7 @@ def image_to_dict(img: Image) -> dict:
         "status": derive_image_status(img.tag or []),
         "caption": img.caption,
         "details": img.details,
+        "missing_boxes": list(img.missing_boxes or []),
     }
 
 
@@ -824,6 +982,25 @@ def box_to_dict(box: Box) -> dict:
         "ocr_text": box.ocr_text,
         "caption": box.caption,
         "details": box.details,
+    }
+
+
+BOX_LOG_FIELDS = ("class", "box_points", "segment_points", "ocr_text", "caption", "tag", "status")
+
+
+def box_log_snapshot(box: Box) -> dict:
+    d = box_to_dict(box)
+    return {"box_id": box.id, "img_id": box.img_id, **{k: d[k] for k in BOX_LOG_FIELDS}}
+
+
+def box_log_diff(before: dict, after: dict) -> dict:
+    """Edit log detail: only fields that changed, as before/after."""
+    changed = [k for k in BOX_LOG_FIELDS if before[k] != after[k]]
+    return {
+        "box_id": after["box_id"],
+        "img_id": after["img_id"],
+        "before": {k: before[k] for k in changed},
+        "after": {k: after[k] for k in changed},
     }
 
 

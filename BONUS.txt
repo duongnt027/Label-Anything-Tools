@@ -1,0 +1,5 @@
+Bài toán Keypoints:
+- Mô tả: Đây là bài toán để  gán một khung xương cho 1 vật thể
+- Quy trình:
+ + Định nghĩa khung xương của 1 nhãn, ví dụ: tạo nhãn Person, phải định nghĩa 17 point (theo đúng thứ tự: mũi, 2 mắt, 2 tai, 2 vai, 2 khuỷu tay, 2 cổ tay, 2 bên hông, 2 đầu gối, 2 gót chân), nhãn Dog có (theo đúng thứ tự)
+

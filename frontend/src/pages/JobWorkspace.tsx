@@ -7,8 +7,12 @@ import AnnotationScreen from "../components/AnnotationScreen";
 import { ResumeFrameModal } from "../components/ResumeFrameModal";
 import ReviewStage1 from "./ReviewStage1";
 import { unlockJobOnLeave } from "../utils/jobLock";
+import { createViewImageScheduler } from "../utils/viewImageRecord";
 import { BoxesCache, prefetchJobImageBoxes, appendBoxToCache, invalidateBoxesCache, stripTrackFromCache } from "../utils/boxesCache";
 import { preloadImageId } from "../utils/imagePrefetch";
+import { TASK_IMPORT_EVENT } from "../utils/taskImportSync";
+import { TASK_CLASSES_EVENT } from "../utils/taskClassSync";
+import { AnnotationTool } from "../utils/annotationTools";
 
 function parseAdminView(raw: string | null): AdminJobView | null {
   if (raw === "annotator" || raw === "s1" || raw === "s2") return raw;
@@ -43,32 +47,27 @@ export default function JobWorkspace() {
   const [idx, setIdx] = useState(0);
   const [boxes, setBoxes] = useState<Box[]>([]);
   const [taskClasses, setTaskClasses] = useState<string[]>([]);
+  const [taskClassColors, setTaskClassColors] = useState<Record<string, string>>({});
+  const [enabledTools, setEnabledTools] = useState<AnnotationTool[] | undefined>(undefined);
   const boxesCacheRef = useRef<BoxesCache>(new Map());
   const navTokenRef = useRef(0);
   const idxRef = useRef(0);
   idxRef.current = idx;
-  const viewImageTimerRef = useRef<number | null>(null);
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
+  const viewSchedulerRef = useRef<ReturnType<typeof createViewImageScheduler> | null>(null);
 
-  const scheduleViewImage = useCallback(
-    (imageId: number) => {
-      if (!jobId) return;
-      if (viewImageTimerRef.current != null) window.clearTimeout(viewImageTimerRef.current);
-      viewImageTimerRef.current = window.setTimeout(() => {
-        viewImageTimerRef.current = null;
-        void api<{ job: Job }>(`/api/jobs/${jobId}/view-image/${imageId}`, { method: "POST" }).then((r) =>
-          setJob(r.job),
-        );
-      }, 450);
-    },
-    [jobId],
-  );
+  const scheduleViewImage = useCallback((imageId: number) => {
+    viewSchedulerRef.current?.schedule(imageId);
+  }, []);
 
-  useEffect(
-    () => () => {
-      if (viewImageTimerRef.current != null) window.clearTimeout(viewImageTimerRef.current);
-    },
-    [],
-  );
+  useEffect(() => {
+    viewSchedulerRef.current = createViewImageScheduler(jobId, (j) => setJob(j));
+    return () => {
+      const cur = imagesRef.current[idxRef.current]?.id;
+      viewSchedulerRef.current?.dispose(cur);
+    };
+  }, [jobId]);
 
   /** Footprint from DB (view_image log); null = not loaded yet. */
   const [resumeOfferIndex, setResumeOfferIndex] = useState<number | null | undefined>(undefined);
@@ -110,17 +109,17 @@ export default function JobWorkspace() {
       job: Job;
       can_edit: boolean;
       task_classes: string[];
+      task_class_colors?: Record<string, string>;
+      task_enabled_tools?: AnnotationTool[];
       resume_order_index?: number | null;
     }>(`/api/jobs/${jobId}/open?${qs.toString()}`, { method: "POST" }).then((r) => {
       setJob(r.job);
       setCanEdit(r.can_edit);
       setTaskClasses(r.task_classes || []);
+      setTaskClassColors(r.task_class_colors || {});
+      setEnabledTools(r.task_enabled_tools);
       const ri = r.resume_order_index;
-      if (user?.role === "admin") {
-        setResumeOfferIndex(null);
-        setWorkspaceBootIndex(0);
-        setResumeDecided(true);
-      } else if (typeof ri === "number" && ri > 0) {
+      if (typeof ri === "number" && ri > 0) {
         setResumeOfferIndex(ri);
         setWorkspaceBootIndex(ri);
         setResumeDecided(false);
@@ -140,13 +139,59 @@ export default function JobWorkspace() {
 
   useEffect(() => {
     if (!jobId) return;
-    const onUnload = () => unlockJobOnLeave(jobId);
+    const onUnload = () => {
+      const cur = imagesRef.current[idxRef.current]?.id;
+      viewSchedulerRef.current?.flush(cur);
+      unlockJobOnLeave(jobId);
+    };
     window.addEventListener("beforeunload", onUnload);
     return () => {
       window.removeEventListener("beforeunload", onUnload);
       unlockJobOnLeave(jobId);
     };
   }, [jobId]);
+
+  useEffect(() => {
+    const taskId = job?.task_id;
+    if (!taskId || !jobId) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId: number }>).detail;
+      if (detail?.taskId !== taskId) return;
+      boxesCacheRef.current.clear();
+      const im = imagesRef.current[idxRef.current];
+      if (!im) return;
+      void api<Box[]>(`/api/jobs/${jobId}/images/${im.id}/boxes`).then((b) => {
+        boxesCacheRef.current.set(im.id, b);
+        setBoxes(b);
+      });
+      void api<{ classes?: string[] }>(`/api/tasks/${taskId}`)
+        .then((t) => setTaskClasses(t.classes || []))
+        .catch(() => {});
+    };
+    window.addEventListener(TASK_IMPORT_EVENT, handler);
+    return () => window.removeEventListener(TASK_IMPORT_EVENT, handler);
+  }, [job?.task_id, jobId]);
+
+  useEffect(() => {
+    const taskId = job?.task_id;
+    if (!taskId) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId: number; classes: string[]; class_colors: Record<string, string> }>)
+        .detail;
+      if (detail?.taskId !== taskId) return;
+      setTaskClasses(detail.classes);
+      setTaskClassColors(detail.class_colors);
+      const im = imagesRef.current[idxRef.current];
+      if (im && jobId) {
+        void api<Box[]>(`/api/jobs/${jobId}/images/${im.id}/boxes`).then((b) => {
+          boxesCacheRef.current.set(im.id, b);
+          setBoxes(b);
+        });
+      }
+    };
+    window.addEventListener(TASK_CLASSES_EVENT, handler);
+    return () => window.removeEventListener(TASK_CLASSES_EVENT, handler);
+  }, [job?.task_id]);
 
   const prefetchAround = useCallback(
     (center: number) => {
@@ -167,38 +212,29 @@ export default function JobWorkspace() {
   }, [idx, images, jobId, showAnnotator, prefetchAround]);
 
   const syncToImageIndex = useCallback(
-    async (next: number) => {
+    (next: number) => {
       if (next < 0 || next >= images.length) return;
       const im = images[next];
       if (!im || !jobId) return;
       const token = ++navTokenRef.current;
 
       const cachedBoxes = boxesCacheRef.current.get(im.id);
-      if (cachedBoxes) {
-        if (token !== navTokenRef.current) return;
-        setBoxes(cachedBoxes);
-        setIdx(next);
-        void preloadImageId(im.id).catch(() => {});
-        scheduleViewImage(im.id);
-        return;
-      }
+      setIdx(next);
+      setBoxes(cachedBoxes ?? []);
+      void preloadImageId(im.id).catch(() => {});
+      scheduleViewImage(im.id);
 
-      try {
-        const [boxesData] = await Promise.all([
-          api<Box[]>(`/api/jobs/${jobId}/images/${im.id}/boxes`).then((b) => {
-            boxesCacheRef.current.set(im.id, b);
-            return b;
-          }),
-          preloadImageId(im.id),
-        ]);
-        if (token !== navTokenRef.current) return;
-        setBoxes(boxesData);
-        setIdx(next);
-        scheduleViewImage(im.id);
-      } catch {
-        if (token !== navTokenRef.current) return;
-        setIdx(next);
-      }
+      if (cachedBoxes) return;
+
+      void api<Box[]>(`/api/jobs/${jobId}/images/${im.id}/boxes`)
+        .then((boxesData) => {
+          if (token !== navTokenRef.current) return;
+          boxesCacheRef.current.set(im.id, boxesData);
+          setBoxes(boxesData);
+        })
+        .catch(() => {
+          if (token !== navTokenRef.current) return;
+        });
     },
     [images, jobId, scheduleViewImage],
   );
@@ -219,6 +255,8 @@ export default function JobWorkspace() {
   }, []);
 
   const leaveBack = () => {
+    const cur = imagesRef.current[idxRef.current]?.id;
+    viewSchedulerRef.current?.flush(cur);
     unlockJobOnLeave(jobId);
     if (user?.role === "admin" && job?.task_id) {
       nav(`/admin/tasks/${job.task_id}?tab=jobs`);
@@ -366,6 +404,8 @@ export default function JobWorkspace() {
         }}
         taskId={job.task_id}
         taskClasses={taskClasses}
+        taskClassColors={taskClassColors}
+        enabledTools={enabledTools}
         onTaskClassesChange={setTaskClasses}
         canEdit={canEdit}
         lockedByUsername={lockName}

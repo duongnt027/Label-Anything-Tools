@@ -1,0 +1,17 @@
+{
+    "files.watcherExclude": {
+        "**/mapping_data/**": true,
+        "**/workspaces/**": true,
+        "**/exports/**": true,
+        "**/test_output/**": true
+    },
+    "python.analysis.exclude": [
+        "**/node_modules",
+        "**/__pycache__",
+        "**/.*",
+        "mapping_data",
+        "workspaces",
+        "exports",
+        "test_output"
+    ]
+}

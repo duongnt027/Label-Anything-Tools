@@ -28,7 +28,7 @@ from app.services.jobs import (
     write_log,
 )
 from app.services.status import derive_image_status
-from app.services.tasks import box_to_dict, image_to_dict, inject_golden_images
+from app.services.tasks import box_log_snapshot, box_to_dict, image_to_dict, inject_golden_images, task_enabled_tools
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -457,7 +457,9 @@ def open_job(
         "can_edit": can_edit,
         "effective_role": effective_role,
         "task_classes": (task.classes if task else []) or [],
+        "task_class_colors": {str(k): str(v) for k, v in ((task.class_colors if task else None) or {}).items() if v},
         "min_role_to_add_class": task.min_role_to_add_class.value if task else "admin",
+        "task_enabled_tools": task_enabled_tools(task),
         "resume_order_index": resume_order_index,
     }
 
@@ -539,14 +541,13 @@ def delete_track_boxes(
     track_id = (body.track_id or "").strip()
     if not track_id:
         raise HTTPException(400, "track_id required")
-    imgs = (
-        db.query(Image)
-        .filter(
-            Image.job_id == job_id,
-            func.coalesce(Image.order_index, 0) >= body.from_order_index,
-        )
-        .all()
+    q = db.query(Image).filter(
+        Image.job_id == job_id,
+        func.coalesce(Image.order_index, 0) >= body.from_order_index,
     )
+    if body.image_ids is not None:
+        q = q.filter(Image.id.in_(body.image_ids))
+    imgs = q.all()
     deleted = 0
     for img in imgs:
         for box in list(img.boxes):
@@ -558,6 +559,7 @@ def delete_track_boxes(
                 action=LogAction.delete_box,
                 target_type=LogTargetType.box,
                 target_id=box.id,
+                detail=json.dumps(box_log_snapshot(box), ensure_ascii=False),
             )
             db.delete(box)
             deleted += 1

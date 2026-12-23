@@ -8,11 +8,14 @@ export type AnnotateTool = "box" | "segment" | "hand";
 export type ShapeFilter = "all" | "box" | "segment" | "none";
 
 const LINE_W = 1;
-const POINT_R = 3;
-const HIT_CORNER = 8;
-const HIT_VERTEX = 8;
+const MISSING_BOX_COLOR = "#facc15";
+const POINT_R = 5;
+const HIT_CORNER = 12;
+const HIT_VERTEX = 12;
 /** Minimum box width/height on screen when drawing (px). */
 const MIN_BOX_PX = 4;
+/** Minimum box width/height when resizing, in image pixels so zoom does not change it. */
+const MIN_BOX_IMG_PX = 2;
 
 type Pt = { x: number; y: number };
 
@@ -66,6 +69,89 @@ function boxFromDragCorners(x0: number, y0: number, x1: number, y1: number) {
   };
 }
 
+/** Keep a box fully inside normalized image bounds [0, 1] without changing its size. */
+function clampBoxPosition(box: { xc: number; yc: number; w: number; h: number }) {
+  const w = Math.min(box.w, 1);
+  const h = Math.min(box.h, 1);
+  const halfW = w / 2;
+  const halfH = h / 2;
+  return {
+    xc: Math.min(1 - halfW, Math.max(halfW, box.xc)),
+    yc: Math.min(1 - halfH, Math.max(halfH, box.yc)),
+    w,
+    h,
+  };
+}
+
+/**
+ * One axis of a resize: `anchor` is the edge that must not move, `moving` is the edge
+ * under the cursor. The minimum size is absorbed by the moving edge so the anchored
+ * side stays put instead of the whole box sliding away.
+ */
+function spanFromAnchor(anchor: number, moving: number, min: number): [number, number] {
+  let lo = Math.min(anchor, moving);
+  let hi = Math.max(anchor, moving);
+  if (hi - lo < min) {
+    if (moving >= anchor) hi = lo + min;
+    else lo = hi - min;
+  }
+  if (lo < 0) {
+    hi -= lo;
+    lo = 0;
+  }
+  if (hi > 1) {
+    lo -= hi - 1;
+    hi = 1;
+  }
+  return [Math.max(0, lo), Math.min(1, hi)];
+}
+
+/** Resize a box by dragging `corner` (or edge) to (cx, cy), keeping the opposite side anchored. */
+function resizeBoxFromCorner(
+  orig: { xc: number; yc: number; w: number; h: number },
+  corner: Corner,
+  cx: number,
+  cy: number,
+  minW: number,
+  minH: number,
+) {
+  const anchorX = corner.includes("w") ? orig.xc + orig.w / 2 : orig.xc - orig.w / 2;
+  const anchorY = corner.includes("n") ? orig.yc + orig.h / 2 : orig.yc - orig.h / 2;
+  // Edge handles (n/s/e/w) leave the other axis untouched.
+  const [left, right] =
+    corner.includes("w") || corner.includes("e")
+      ? spanFromAnchor(clampNorm(anchorX), clampNorm(cx), minW)
+      : [orig.xc - orig.w / 2, orig.xc + orig.w / 2];
+  const [top, bottom] =
+    corner.includes("n") || corner.includes("s")
+      ? spanFromAnchor(clampNorm(anchorY), clampNorm(cy), minH)
+      : [orig.yc - orig.h / 2, orig.yc + orig.h / 2];
+  return {
+    xc: (left + right) / 2,
+    yc: (top + bottom) / 2,
+    w: right - left,
+    h: bottom - top,
+  };
+}
+
+/** Translate segment points, clamping movement so all points stay inside [0, 1]. */
+function clampSegmentTranslation(origSegs: Pt[], dx: number, dy: number): Pt[] {
+  if (!origSegs.length) return [];
+  let minDx = -Infinity;
+  let maxDx = Infinity;
+  let minDy = -Infinity;
+  let maxDy = Infinity;
+  for (const p of origSegs) {
+    minDx = Math.max(minDx, -p.x);
+    maxDx = Math.min(maxDx, 1 - p.x);
+    minDy = Math.max(minDy, -p.y);
+    maxDy = Math.min(maxDy, 1 - p.y);
+  }
+  const cdx = Math.min(maxDx, Math.max(minDx, dx));
+  const cdy = Math.min(maxDy, Math.max(minDy, dy));
+  return origSegs.map((p) => ({ x: p.x + cdx, y: p.y + cdy }));
+}
+
 function bboxFromPts(pts: Pt[]) {
   if (!pts.length) return { xc: 0.5, yc: 0.5, w: 0.01, h: 0.01 };
   const xs = pts.map((p) => p.x);
@@ -82,7 +168,13 @@ function bboxFromPts(pts: Pt[]) {
   };
 }
 
-type Corner = "nw" | "ne" | "sw" | "se";
+type Corner = "nw" | "ne" | "sw" | "se" | "n" | "s" | "e" | "w";
+
+function cornerCursor(corner: Corner): string {
+  if (corner === "n" || corner === "s") return "ns-resize";
+  if (corner === "e" || corner === "w") return "ew-resize";
+  return corner === "nw" || corner === "se" ? "nwse-resize" : "nesw-resize";
+}
 
 type DragState =
   | { kind: "pan"; x: number; y: number }
@@ -100,6 +192,8 @@ type DragState =
       id: number;
       corner: Corner;
       orig: { xc: number; yc: number; w: number; h: number };
+      grabDx: number;
+      grabDy: number;
     }
   | {
       kind: "vertex";
@@ -110,6 +204,43 @@ type DragState =
 
 type GeometryPatch = { box_points?: string; segment_points?: string };
 
+type PendingCommit = {
+  id: number;
+  box_points?: string;
+  segment_points?: string;
+  box?: { xc: number; yc: number; w: number; h: number };
+  seg?: Pt[];
+};
+
+function geometryMatchesBox(box: BoxType, pending: PendingCommit): boolean {
+  if (pending.box_points != null && box.box_points !== pending.box_points) {
+    const cur = parseBox(box.box_points);
+    const exp = parseBox(pending.box_points);
+    const eps = 1e-5;
+    if (
+      Math.abs(cur.xc - exp.xc) > eps ||
+      Math.abs(cur.yc - exp.yc) > eps ||
+      Math.abs(cur.w - exp.w) > eps ||
+      Math.abs(cur.h - exp.h) > eps
+    ) {
+      return false;
+    }
+  }
+  if (pending.segment_points != null && (box.segment_points || "") !== pending.segment_points) {
+    const cur = parseSegment(box.segment_points || "");
+    const exp = parseSegment(pending.segment_points);
+    if (cur.length !== exp.length) return false;
+    for (let i = 0; i < cur.length; i++) {
+      if (Math.abs(cur[i].x - exp[i].x) > 1e-5 || Math.abs(cur[i].y - exp[i].y) > 1e-5) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export type MissingBox = { class: string; x_center: number; y_center: number; w: number; h: number };
+
 type Props = {
   imageUrl: string;
   /** When set, boxes are only drawn after this image is loaded (avoids box/image mismatch). */
@@ -119,10 +250,17 @@ type Props = {
   tool: AnnotateTool;
   readOnly?: boolean;
   classOrder?: string[];
+  classColors?: Record<string, string>;
   defaultClass?: string;
   /** When set, all boxes/segments use this stroke color (review stage 1). */
   uniformStrokeColor?: string;
   hiddenBoxIds?: ReadonlySet<number>;
+  /** Model-only boxes (GT lacks them); drawn as dashed yellow, not selectable. */
+  missingBoxes?: MissingBox[];
+  /** Boxes drawn with an extra thick outline (error focus). */
+  highlightIds?: ReadonlySet<number>;
+  /** Draw missing boxes with a thick outline (error focus). */
+  highlightMissing?: boolean;
   /** When set, only matching shapes are drawn / hit-tested. */
   shapeFilter?: ShapeFilter;
   /** Hand-tool edits box rect or segment polygon when both exist. */
@@ -137,7 +275,11 @@ type Props = {
   onUpdateBox?: (id: number, patch: GeometryPatch) => void;
 };
 
+export type FocusRect = { xc: number; yc: number; w: number; h: number };
+
 export type AnnotationCanvasHandle = {
+  /** Zoom/pan so all given normalized rects are visible (with padding). */
+  focusRects: (rects: FocusRect[]) => void;
   /** Remove last point while drawing a segment; returns true if handled. */
   undoSegmentDraftPoint: () => boolean;
 };
@@ -151,9 +293,13 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
   tool,
   readOnly,
   classOrder = [],
+  classColors,
   defaultClass,
   uniformStrokeColor,
   hiddenBoxIds,
+  missingBoxes,
+  highlightIds,
+  highlightMissing,
   shapeFilter = "all",
   interactionTarget = "auto",
   disablePan,
@@ -178,6 +324,7 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
   const previewRef = useRef<{ xc: number; yc: number; w: number; h: number } | null>(null);
   const segPreviewRef = useRef<Pt[] | null>(null);
   const mouseRef = useRef<{ px: number; py: number } | null>(null);
+  const [hoverMissing, setHoverMissing] = useState<{ box: MissingBox; x: number; y: number } | null>(null);
   const segMouseRef = useRef<{ px: number; py: number } | null>(null);
   const pendingMoveRef = useRef<{
     id: number;
@@ -194,7 +341,10 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     startPx: number;
     startPy: number;
     orig: { xc: number; yc: number; w: number; h: number };
+    grabDx: number;
+    grabDy: number;
   } | null>(null);
+  const pendingCommitRef = useRef<PendingCommit | null>(null);
   const rafDrawRef = useRef<number | null>(null);
   const [stackOrder, setStackOrder] = useState<number[]>([]);
 
@@ -302,6 +452,9 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
       applyLoadedImage(cached);
       return;
     }
+    imgElRef.current = null;
+    loadedImageIdRef.current = null;
+    setImg(null);
     void preloadImageUrl(imageUrl)
       .then((i) => {
         if (!cancelled) applyLoadedImage(i);
@@ -335,7 +488,7 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
 
   const classIndex = useMemo(() => buildClassColorIndex(classOrder), [classOrder]);
   const colorForClass = (cls: string) =>
-    uniformStrokeColor || classColorForName(cls, classIndex);
+    uniformStrokeColor || classColorForName(cls, classIndex, classColors);
 
   const draftStroke = () =>
     uniformStrokeColor || colorForClass(defaultClass || classOrder[0] || "default");
@@ -350,10 +503,10 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     return { rect, base, scale, ox, oy };
   }, [img]);
 
-  const draggingBoxId = () => {
+  const overlayBoxId = () => {
     const d = dragRef.current;
-    if (!d || d.kind === "pan" || d.kind === "draw") return null;
-    return d.id;
+    if (d && d.kind !== "pan" && d.kind !== "draw") return d.id;
+    return pendingCommitRef.current?.id ?? null;
   };
 
   const drawBoxShape = (
@@ -408,6 +561,10 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
         drawPoint(ctx, x + bw, y, stroke);
         drawPoint(ctx, x, y + bh, stroke);
         drawPoint(ctx, x + bw, y + bh, stroke);
+        drawPoint(ctx, x + bw / 2, y, stroke);
+        drawPoint(ctx, x + bw / 2, y + bh, stroke);
+        drawPoint(ctx, x, y + bh / 2, stroke);
+        drawPoint(ctx, x + bw, y + bh / 2, stroke);
       }
     }
   };
@@ -445,11 +602,14 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     ctx.drawImage(img, ox, oy, img.width * scale, img.height * scale);
 
     const activeImageId = imageIdRef.current;
-    const renderBoxes = boxesRef.current.filter(
-      (b) => activeImageId == null || b.img_id == null || b.img_id === activeImageId,
-    );
+    const imageReady = activeImageId == null || loadedImageIdRef.current === activeImageId;
+    const renderBoxes = imageReady
+      ? boxesRef.current.filter(
+          (b) => activeImageId == null || b.img_id == null || b.img_id === activeImageId,
+        )
+      : [];
 
-    const skipId = draggingBoxId();
+    const skipId = overlayBoxId();
     const selected = selectedIdRef.current;
 
     renderBoxes.forEach((b) => {
@@ -457,11 +617,48 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
       if (hiddenBoxIds?.has(b.id)) return;
       if (!shapeVisible(b)) return;
       drawBoxShape(ctx, b, scale, ox, oy, b.id === selected);
+      if (highlightIds?.has(b.id) && b.box_points) {
+        const { xc, yc, w, h } = parseBox(b.box_points);
+        ctx.save();
+        ctx.strokeStyle = "#f97316";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(
+          (xc - w / 2) * img.width * scale + ox - 2,
+          (yc - h / 2) * img.height * scale + oy - 2,
+          w * img.width * scale + 4,
+          h * img.height * scale + 4,
+        );
+        ctx.restore();
+      }
     });
+
+    if (imageReady && missingBoxes?.length) {
+      ctx.save();
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = MISSING_BOX_COLOR;
+      ctx.fillStyle = MISSING_BOX_COLOR;
+      ctx.lineWidth = highlightMissing ? 3 : LINE_W + 1;
+      ctx.font = "11px sans-serif";
+      missingBoxes.forEach((m) => {
+        const x = (m.x_center - m.w / 2) * img.width * scale + ox;
+        const y = (m.y_center - m.h / 2) * img.height * scale + oy;
+        ctx.strokeRect(x, y, m.w * img.width * scale, m.h * img.height * scale);
+        ctx.setLineDash([]);
+        ctx.fillText(`thiếu: ${m.class}`, x, Math.max(10, y - 3));
+        ctx.setLineDash([6, 4]);
+      });
+      ctx.restore();
+    }
 
     const skipBox = skipId != null ? boxesRef.current.find((x) => x.id === skipId) : null;
     const strokePreview = colorForClass(skipBox?.class || defaultClass || "");
-    const segPreview = segPreviewRef.current;
+    const pending = pendingCommitRef.current;
+    let segPreview = segPreviewRef.current;
+    let preview = previewRef.current;
+    if (pending?.id === skipId) {
+      if (pending.seg) segPreview = pending.seg;
+      if (pending.box) preview = pending.box;
+    }
     if (segPreview && segPreview.length >= 2 && skipId) {
       ctx.strokeStyle = strokePreview;
       ctx.lineWidth = LINE_W;
@@ -483,7 +680,6 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
         drawPoint(ctx, p.x * img.width * scale + ox, p.y * img.height * scale + oy, strokePreview);
       });
     } else {
-      const preview = previewRef.current;
       if (preview && skipId) {
         ctx.strokeStyle = strokePreview;
         ctx.lineWidth = LINE_W;
@@ -562,12 +758,44 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     readOnly,
     classIndex,
     hiddenBoxIds,
+    missingBoxes,
+    highlightIds,
+    highlightMissing,
     shapeVisible,
   ]);
+
+  const commitGeometry = useCallback(
+    (id: number, patch: GeometryPatch, overlay: PendingCommit) => {
+      pendingCommitRef.current = overlay;
+      previewRef.current = null;
+      segPreviewRef.current = null;
+      onUpdateBox?.(id, patch);
+      draw();
+    },
+    [draw, onUpdateBox],
+  );
 
   useEffect(() => {
     draw();
   }, [stackOrder, draw]);
+
+  useEffect(() => {
+    draw();
+  }, [selectedId, draw]);
+
+  useEffect(() => {
+    const pending = pendingCommitRef.current;
+    if (!pending) return;
+    const box = boxes.find((b) => b.id === pending.id);
+    if (box && geometryMatchesBox(box, pending)) {
+      pendingCommitRef.current = null;
+      draw();
+    }
+  }, [boxes, draw]);
+
+  useEffect(() => {
+    pendingCommitRef.current = null;
+  }, [imageId]);
 
   const scheduleDraw = useCallback(() => {
     if (rafDrawRef.current != null) return;
@@ -647,6 +875,29 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
   useImperativeHandle(
     ref,
     () => ({
+      focusRects: (rects: FocusRect[]) => {
+        const wrap = wrapRef.current;
+        if (!img || !wrap || !rects.length) return;
+        const x1 = Math.min(...rects.map((r) => r.xc - r.w / 2));
+        const x2 = Math.max(...rects.map((r) => r.xc + r.w / 2));
+        const y1 = Math.min(...rects.map((r) => r.yc - r.h / 2));
+        const y2 = Math.max(...rects.map((r) => r.yc + r.h / 2));
+        const vw = Math.max((x2 - x1) * 1.6, 0.08);
+        const vh = Math.max((y2 - y1) * 1.6, 0.08);
+        const xc = (x1 + x2) / 2;
+        const yc = (y1 + y2) / 2;
+        const rect = wrap.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const base = Math.min(rect.width / img.width, rect.height / img.height);
+        const target = Math.min(rect.width / (vw * img.width), rect.height / (vh * img.height));
+        const sc = Math.max(1, target / base);
+        panRef.current.scale = sc;
+        const s = base * sc;
+        panRef.current.x = rect.width / 2 - xc * img.width * s - (rect.width - img.width * s) / 2;
+        panRef.current.y = rect.height / 2 - yc * img.height * s - (rect.height - img.height * s) / 2;
+        bump((n) => n + 1);
+        draw();
+      },
       undoSegmentDraftPoint: () => {
         if (readOnly) return false;
         if (toolRef.current !== "segment") return false;
@@ -658,7 +909,7 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
         return true;
       },
     }),
-    [readOnly, draw],
+    [readOnly, draw, img],
   );
 
   useEffect(() => {
@@ -752,11 +1003,24 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
       { c: "ne", x: x + bw, y },
       { c: "sw", x, y: y + bh },
       { c: "se", x: x + bw, y: y + bh },
+      { c: "n", x: x + bw / 2, y },
+      { c: "s", x: x + bw / 2, y: y + bh },
+      { c: "w", x, y: y + bh / 2 },
+      { c: "e", x: x + bw, y: y + bh / 2 },
     ];
+    // Shrink the grab radius on small boxes, otherwise the four zones overlap and a
+    // click near one corner can latch onto another.
+    const radius = Math.max(4, Math.min(HIT_CORNER, bw / 2, bh / 2));
+    let best: Corner | null = null;
+    let bestDist = Infinity;
     for (const corner of corners) {
-      if (Math.hypot(px - corner.x, py - corner.y) <= HIT_CORNER) return corner.c;
+      const dist = Math.hypot(px - corner.x, py - corner.y);
+      if (dist <= radius && dist < bestDist) {
+        bestDist = dist;
+        best = corner.c;
+      }
     }
-    return null;
+    return best;
   };
 
   const hitVertex = (px: number, py: number, segs: Pt[]): number | null => {
@@ -770,9 +1034,106 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     return null;
   };
 
+  const syncCursor = useCallback(
+    (px?: number, py?: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      let cursor = "default";
+      if (!readOnly) {
+        const drag = dragRef.current;
+        if (drag?.kind === "resize") {
+          cursor = cornerCursor(drag.corner);
+        } else if (drag?.kind === "vertex") {
+          cursor = "move";
+        } else if (toolRef.current === "segment") {
+          cursor = "cell";
+        } else if (toolRef.current === "box") {
+          cursor = "crosshair";
+        } else if (toolRef.current === "hand" && px != null && py != null) {
+          const sel = selectedIdRef.current;
+          if (sel != null) {
+            const box = boxesRef.current.find((b) => b.id === sel);
+            if (box && !isHidden(box.id)) {
+              const segs = parseSegment(box.segment_points || "");
+              const interaction = interactionTargetRef.current;
+              const useSegment =
+                segs.length >= 2 &&
+                (interaction === "segment" ||
+                  (interaction === "auto" && isSegmentAnnotation(box)));
+              if (useSegment) {
+                if (hitVertex(px, py, segs) != null) cursor = "move";
+              } else {
+                const corner = hitCorner(px, py, box);
+                if (corner) cursor = cornerCursor(corner);
+              }
+            }
+          }
+        }
+      }
+      canvas.style.cursor = cursor;
+    },
+    [readOnly, img],
+  );
+
+  useEffect(() => {
+    syncCursor();
+  }, [selectedId, tool, readOnly, syncCursor]);
+
+  const tryBeginHandleDrag = (px: number, py: number, box: BoxType): boolean => {
+    if (isHidden(box.id)) return false;
+    const interaction = interactionTargetRef.current;
+    const segs = parseSegment(box.segment_points || "");
+    const useSegmentVerts =
+      segs.length >= 2 &&
+      (interaction === "segment" || (interaction === "auto" && isSegmentAnnotation(box)));
+    if (useSegmentVerts) {
+      const vi = hitVertex(px, py, segs);
+      if (vi != null) {
+        dragRef.current = {
+          kind: "vertex",
+          id: box.id,
+          index: vi,
+          origSegs: segs.map((p) => ({ ...p })),
+        };
+        segPreviewRef.current = segs.map((p) => ({ ...p }));
+        return true;
+      }
+    } else {
+      const corner = hitCorner(px, py, box);
+      if (corner) {
+        const orig = parseBox(box.box_points);
+        const { scale, ox, oy } = viewTransform();
+        const ix = (px - ox) / (img!.width * scale);
+        const iy = (py - oy) / (img!.height * scale);
+        const cornerX = corner.includes("w") ? orig.xc - orig.w / 2 : orig.xc + orig.w / 2;
+        const cornerY = corner.includes("n") ? orig.yc - orig.h / 2 : orig.yc + orig.h / 2;
+        pendingResizeRef.current = {
+          id: box.id,
+          corner,
+          startPx: px,
+          startPy: py,
+          orig,
+          // Keep the gap between cursor and corner so grabbing off-center does not
+          // teleport the corner onto the cursor.
+          grabDx: cornerX - ix,
+          grabDy: cornerY - iy,
+        };
+        return true;
+      }
+    }
+    return false;
+  };
+
   const onMouseDown = (e: React.MouseEvent) => {
     if (!img) return;
     e.preventDefault();
+
+    // Right-drag pans the image in every tool / read-only mode.
+    if (e.button === 2) {
+      if (!disablePan) dragRef.current = { kind: "pan", x: e.clientX, y: e.clientY };
+      return;
+    }
+    if (e.button !== 0) return;
 
     if (e.detail >= 2) {
       e.preventDefault();
@@ -813,41 +1174,11 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
 
     if (tool === "hand") {
       const selected = selectedId ? boxesRef.current.find((b) => b.id === selectedId) : null;
-      if (tool === "hand" && selected && !isHidden(selected.id)) {
-        const target = interactionTargetRef.current;
-        const segs = parseSegment(selected.segment_points || "");
-        const useSegmentVerts =
-          segs.length >= 2 &&
-          (target === "segment" || (target === "auto" && isSegmentAnnotation(selected)));
-        if (useSegmentVerts) {
-          const vi = hitVertex(px, py, segs);
-          if (vi != null) {
-            dragRef.current = {
-              kind: "vertex",
-              id: selected.id,
-              index: vi,
-              origSegs: segs.map((p) => ({ ...p })),
-            };
-            segPreviewRef.current = segs.map((p) => ({ ...p }));
-            return;
-          }
-        } else {
-          const corner = hitCorner(px, py, selected);
-          if (corner) {
-            pendingResizeRef.current = {
-              id: selected.id,
-              corner,
-              startPx: px,
-              startPy: py,
-              orig: parseBox(selected.box_points),
-            };
-            return;
-          }
-        }
-      }
+      if (selected && tryBeginHandleDrag(px, py, selected)) return;
 
       const hits = boxHitsAt(ix, iy);
-      if (tool === "hand" && e.shiftKey && hits.length >= 2) {
+
+      if (e.shiftKey && hits.length >= 2) {
         const topId = hits[0];
         const nextId = hits[1];
         sendBoxToBack(topId);
@@ -856,9 +1187,14 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
         return;
       }
 
-      const hit = hits[0] ?? null;
-      if (hit) {
-        beginHandBoxDrag(hit, ix, iy, px, py);
+      let targetId = hits[0] ?? null;
+      if (targetId != null && hits.length > 1 && selectedId != null) {
+        const other = hits.find((id) => id !== selectedId);
+        if (other != null) targetId = other;
+      }
+
+      if (targetId != null) {
+        beginHandBoxDrag(targetId, ix, iy, px, py);
         return;
       }
 
@@ -869,6 +1205,18 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
   const onMouseMove = (e: React.MouseEvent) => {
     if (!img) return;
     const { ix, iy, px, py, scale, ox, oy } = normFromEvent(e);
+    if (missingBoxes?.length) {
+      const hit = missingBoxes.find(
+        (m) =>
+          Math.abs(ix - m.x_center) <= m.w / 2 && Math.abs(iy - m.y_center) <= m.h / 2,
+      );
+      setHoverMissing((prev) => {
+        if (!hit) return prev ? null : prev;
+        return { box: hit, x: px, y: py };
+      });
+    } else if (hoverMissing) {
+      setHoverMissing(null);
+    }
     if (toolRef.current === "box" && !readOnly) {
       mouseRef.current = { px, py };
     }
@@ -908,6 +1256,8 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
           id: pendingResize.id,
           corner: pendingResize.corner,
           orig: pendingResize.orig,
+          grabDx: pendingResize.grabDx,
+          grabDy: pendingResize.grabDy,
         };
         previewRef.current = { ...pendingResize.orig };
         pendingResizeRef.current = null;
@@ -915,6 +1265,7 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     }
 
     if (!dragRef.current) {
+      syncCursor(px, py);
       if (toolRef.current === "box" || toolRef.current === "segment") scheduleDraw();
       return;
     }
@@ -940,14 +1291,14 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
       const dx = ix - drag.startIx;
       const dy = iy - drag.startIy;
       if (drag.origSegs?.length) {
-        segPreviewRef.current = drag.origSegs.map((p) => ({ x: p.x + dx, y: p.y + dy }));
+        segPreviewRef.current = clampSegmentTranslation(drag.origSegs, dx, dy);
       } else {
-        previewRef.current = {
+        previewRef.current = clampBoxPosition({
           xc: drag.orig.xc + dx,
           yc: drag.orig.yc + dy,
           w: drag.orig.w,
           h: drag.orig.h,
-        };
+        });
       }
       scheduleDraw();
       return;
@@ -965,25 +1316,15 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
     }
 
     if (drag.kind === "resize") {
-      const { xc, yc, w, h } = drag.orig;
-      let x1 = xc - w / 2;
-      let y1 = yc - h / 2;
-      let x2 = xc + w / 2;
-      let y2 = yc + h / 2;
-      if (drag.corner.includes("w")) x1 = ix;
-      if (drag.corner.includes("e")) x2 = ix;
-      if (drag.corner.includes("n")) y1 = iy;
-      if (drag.corner.includes("s")) y2 = iy;
-      const nx1 = Math.min(x1, x2);
-      const nx2 = Math.max(x1, x2);
-      const ny1 = Math.min(y1, y2);
-      const ny2 = Math.max(y1, y2);
-      previewRef.current = {
-        xc: (nx1 + nx2) / 2,
-        yc: (ny1 + ny2) / 2,
-        w: Math.max(0.005, nx2 - nx1),
-        h: Math.max(0.005, ny2 - ny1),
-      };
+      previewRef.current = resizeBoxFromCorner(
+        drag.orig,
+        drag.corner,
+        ix + drag.grabDx,
+        iy + drag.grabDy,
+        MIN_BOX_IMG_PX / img.width,
+        MIN_BOX_IMG_PX / img.height,
+      );
+      syncCursor(px, py);
       scheduleDraw();
     }
   };
@@ -1024,12 +1365,16 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
 
     if (drag.kind === "vertex" && onUpdateBox && segPreviewRef.current) {
       const pts = segPreviewRef.current;
-      onUpdateBox(drag.id, {
+      const patch = {
         segment_points: formatSegment(pts),
         box_points: formatBox(bboxFromPts(pts)),
+      };
+      dragRef.current = null;
+      commitGeometry(drag.id, patch, {
+        id: drag.id,
+        ...patch,
+        seg: pts.map((p) => ({ ...p })),
       });
-      segPreviewRef.current = null;
-      draw();
       return;
     }
 
@@ -1037,66 +1382,92 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
       const { ix, iy } = normFromEvent(e);
       const dx = ix - drag.startIx;
       const dy = iy - drag.startIy;
+      dragRef.current = null;
       if (Math.abs(dx) >= 0.0005 || Math.abs(dy) >= 0.0005) {
         if (drag.origSegs?.length) {
-          const pts = drag.origSegs.map((p) => ({ x: p.x + dx, y: p.y + dy }));
-          onUpdateBox(drag.id, {
+          const pts = clampSegmentTranslation(drag.origSegs, dx, dy);
+          const patch = {
             segment_points: formatSegment(pts),
             box_points: formatBox(bboxFromPts(pts)),
+          };
+          commitGeometry(drag.id, patch, {
+            id: drag.id,
+            ...patch,
+            seg: pts.map((p) => ({ ...p })),
           });
         } else {
-          onUpdateBox(drag.id, {
-            box_points: formatBox({
-              xc: drag.orig.xc + dx,
-              yc: drag.orig.yc + dy,
-              w: drag.orig.w,
-              h: drag.orig.h,
-            }),
+          const box = clampBoxPosition({
+            xc: drag.orig.xc + dx,
+            yc: drag.orig.yc + dy,
+            w: drag.orig.w,
+            h: drag.orig.h,
           });
+          const patch = { box_points: formatBox(box) };
+          commitGeometry(drag.id, patch, { id: drag.id, ...patch, box });
         }
+      } else {
+        previewRef.current = null;
+        segPreviewRef.current = null;
+        draw();
       }
-      previewRef.current = null;
-      segPreviewRef.current = null;
-      draw();
       return;
     }
 
     if (drag.kind === "resize" && onUpdateBox && previewRef.current) {
-      onUpdateBox(drag.id, { box_points: formatBox(previewRef.current) });
+      const box = previewRef.current;
+      const patch = { box_points: formatBox(box) };
+      dragRef.current = null;
+      commitGeometry(drag.id, patch, { id: drag.id, ...patch, box: { ...box } });
+      return;
     }
+
     previewRef.current = null;
     segPreviewRef.current = null;
     draw();
   };
 
-  let cursor = "default";
-  if (!readOnly) {
-    if (tool === "segment") cursor = "cell";
-    else if (tool === "box") cursor = "crosshair";
-    else cursor = "default";
-  }
-
   return (
     <div className="canvas-area" ref={wrapRef}>
       {!img && <div className="canvas-loading">Đang tải ảnh...</div>}
+      {hoverMissing && (
+        <div
+          className="missing-box-tip"
+          style={{ left: hoverMissing.x + 12, top: hoverMissing.y + 12 }}
+        >
+          <strong>{hoverMissing.box.class}</strong>
+          <span>Lỗi: thiếu box — model có, GT không</span>
+          <span>Nếu GT đúng thì model thiếu thật; nếu GT sai thì GT dư.</span>
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         onMouseEnter={(e) => {
-          if (!img || readOnly || toolRef.current !== "box") return;
+          if (!img || readOnly) return;
           const { px, py } = normFromEvent(e);
-          mouseRef.current = { px, py };
-          draw();
+          if (toolRef.current === "box") {
+            mouseRef.current = { px, py };
+            draw();
+          }
+          syncCursor(px, py);
         }}
         onMouseDown={onMouseDown}
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
+        onContextMenu={(e) => {
+          // Right button is reserved for panning; keep the browser menu away.
+          if (disablePan) return;
+          e.preventDefault();
+          e.stopPropagation();
+        }}
         onMouseLeave={() => {
+          setHoverMissing(null);
           dragRef.current = null;
           previewRef.current = null;
           segPreviewRef.current = null;
           mouseRef.current = null;
           pendingMoveRef.current = null;
           pendingResizeRef.current = null;
+          syncCursor();
           draw();
         }}
         onDoubleClick={(e) => {
@@ -1104,7 +1475,6 @@ const AnnotationCanvas = forwardRef<AnnotationCanvasHandle, Props>(function Anno
           resetView();
           draw();
         }}
-        style={{ cursor }}
       />
     </div>
   );

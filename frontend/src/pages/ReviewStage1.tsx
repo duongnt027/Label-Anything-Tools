@@ -1,13 +1,22 @@
 import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, Box, imageUrl, Job, LaImage } from "../api";
-import AnnotationCanvas, { ShapeFilter } from "../components/AnnotationCanvas";
+import AnnotationCanvas, { AnnotationCanvasHandle, ShapeFilter } from "../components/AnnotationCanvas";
 import { AnnoSlideshowToggle } from "../components/AnnoSlideshowToggle";
 import { AnnoImageListItem } from "../components/AnnoImageListItem";
+import { AnnoImageSearch } from "../components/AnnoImageSearch";
+import {
+  buildImageSearchEntries,
+  filterImageSearchEntries,
+  filteredProgress,
+  stepVisibleIndex,
+} from "../utils/imageSearch";
 import { IconBox, IconHand, IconSegment } from "../components/icons";
 import { useAuth } from "../auth";
 import { useImageSlideshow } from "../hooks/useImageSlideshow";
 import { BoxesCache, prefetchJobImageBoxes } from "../utils/boxesCache";
 import { preloadImageId } from "../utils/imagePrefetch";
+import { TASK_IMPORT_EVENT } from "../utils/taskImportSync";
+import { createViewImageScheduler } from "../utils/viewImageRecord";
 import {
   commitImageTagDetails,
   mergeImageDetailsMeta,
@@ -59,29 +68,36 @@ export default function ReviewStage1({
   const [busy, setBusy] = useState(false);
   const [detailTag, setDetailTag] = useState<string | null>(null);
   const [showBox, setShowBox] = useState(true);
+  const [showMissing, setShowMissing] = useState(false);
+  const [focusedMissing, setFocusedMissing] = useState(false);
+  const canvasRef = useRef<AnnotationCanvasHandle>(null);
+  useEffect(() => {
+    setFocusedMissing(false);
+  }, [idx]);
   const [showSegment, setShowSegment] = useState(true);
+  const [imageFilter, setImageFilter] = useState("");
   const imageListRef = useRef<HTMLDivElement>(null);
   const bootSyncedRef = useRef(false);
   const idxRef = useRef(0);
   idxRef.current = idx;
+  const imagesRef = useRef(images);
+  imagesRef.current = images;
   const slideshowToggleRef = useRef<() => void>(() => {});
   const boxesCacheRef = useRef<BoxesCache>(new Map());
   const boxesFetchGenRef = useRef(0);
-  const viewImageTimerRef = useRef<number | null>(null);
+  const viewSchedulerRef = useRef<ReturnType<typeof createViewImageScheduler> | null>(null);
 
-  const scheduleViewImage = useCallback(
-    (imageId: number) => {
-      if (!jobId) return;
-      if (viewImageTimerRef.current != null) window.clearTimeout(viewImageTimerRef.current);
-      viewImageTimerRef.current = window.setTimeout(() => {
-        viewImageTimerRef.current = null;
-        void api<{ job: Job }>(`/api/jobs/${jobId}/view-image/${imageId}`, { method: "POST" }).then((r) =>
-          onJobChange(r.job),
-        );
-      }, 450);
-    },
-    [jobId, onJobChange],
-  );
+  useEffect(() => {
+    viewSchedulerRef.current = createViewImageScheduler(jobId, onJobChange);
+    return () => {
+      const cur = imagesRef.current[idxRef.current]?.id;
+      viewSchedulerRef.current?.dispose(cur);
+    };
+  }, [jobId, onJobChange]);
+
+  const scheduleViewImage = useCallback((imageId: number) => {
+    viewSchedulerRef.current?.schedule(imageId);
+  }, []);
 
   const applyImageIndex = useCallback(
     (next: number) => {
@@ -106,15 +122,23 @@ export default function ReviewStage1({
     [images, jobId],
   );
 
+  /** Full-list indices of the filtered images (set below); navigation follows this order. */
+  const visibleIndicesRef = useRef<number[]>([]);
+  const stepIndex = (from: number, dir: 1 | -1) => stepVisibleIndex(visibleIndicesRef.current, from, dir);
+
   const getSlideshowIdx = useCallback(() => idxRef.current, []);
   const slideshowNext = useCallback(async () => {
-    const next = Math.min(images.length - 1, idxRef.current + 1);
+    const next = stepVisibleIndex(visibleIndicesRef.current, idxRef.current, 1);
     if (next === idxRef.current) return;
     applyImageIndex(next);
     await new Promise<void>((r) => requestAnimationFrame(() => r()));
-  }, [applyImageIndex, images.length]);
+  }, [applyImageIndex]);
+  const slideshowHasNext = useCallback(
+    () => stepVisibleIndex(visibleIndicesRef.current, idxRef.current, 1) !== idxRef.current,
+    [],
+  );
   const { playing: slideshowPlaying, toggle: toggleSlideshow, speed: slideshowSpeed, cycleSpeed: cycleSlideshowSpeed } =
-    useImageSlideshow(images.length, getSlideshowIdx, slideshowNext);
+    useImageSlideshow(images.length, getSlideshowIdx, slideshowNext, slideshowHasNext);
   slideshowToggleRef.current = toggleSlideshow;
 
   useEffect(() => {
@@ -135,7 +159,6 @@ export default function ReviewStage1({
   );
 
   const current = images[idx];
-  const imagePct = images.length ? Math.round(((idx + 1) / images.length) * 100) : 0;
   const onLastImage = images.length > 0 && idx >= images.length - 1;
   const viewedAll = job.review_s1_process >= job.img_num && job.img_num > 0;
   const continueLit = Boolean(canEdit && (needsStage1 ? onLastImage && viewedAll : true));
@@ -146,6 +169,14 @@ export default function ReviewStage1({
 
   const shapeFilter: ShapeFilter =
     showBox && showSegment ? "all" : showBox ? "box" : showSegment ? "segment" : "none";
+
+  const imageEntries = useMemo(() => buildImageSearchEntries(images), [images]);
+  const visibleImageEntries = useMemo(
+    () => filterImageSearchEntries(imageEntries, imageFilter),
+    [imageEntries, imageFilter],
+  );
+  visibleIndicesRef.current = visibleImageEntries.map((e) => e.index);
+  const progress = filteredProgress(visibleIndicesRef.current, images.length, idx, imageFilter.trim() !== "");
 
   const selectedTags = current?.tag || [];
   const negativeTags = useMemo(
@@ -198,13 +229,26 @@ export default function ReviewStage1({
   useEffect(() => {
     const el = imageListRef.current?.querySelector<HTMLElement>(`[data-img-idx="${idx}"]`);
     el?.scrollIntoView({ block: "nearest", behavior: slideshowPlaying ? "instant" : "smooth" });
-  }, [idx, slideshowPlaying]);
+  }, [idx, slideshowPlaying, imageFilter]);
 
   useEffect(() => {
-    return () => {
-      if (viewImageTimerRef.current != null) window.clearTimeout(viewImageTimerRef.current);
+    const taskId = job.task_id;
+    if (!taskId || !jobId) return;
+    const handler = (e: Event) => {
+      const detail = (e as CustomEvent<{ taskId: number }>).detail;
+      if (detail?.taskId !== taskId) return;
+      boxesCacheRef.current.clear();
+      boxesFetchGenRef.current += 1;
+      const im = imagesRef.current[idxRef.current];
+      if (!im) return;
+      void api<Box[]>(`/api/jobs/${jobId}/images/${im.id}/boxes`).then((b) => {
+        boxesCacheRef.current.set(im.id, b);
+        setBoxes(b);
+      });
     };
-  }, []);
+    window.addEventListener(TASK_IMPORT_EVENT, handler);
+    return () => window.removeEventListener(TASK_IMPORT_EVENT, handler);
+  }, [job.task_id, jobId]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -216,12 +260,18 @@ export default function ReviewStage1({
         slideshowToggleRef.current();
         return;
       }
+      if (k === "m" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        setShowMissing((v) => !v);
+        setFocusedMissing(false);
+        return;
+      }
       if (e.key === "ArrowLeft" || k === "d") {
         e.preventDefault();
-        applyImageIndex(Math.max(0, idxRef.current - 1));
+        applyImageIndex(stepIndex(idxRef.current, -1));
       } else if (e.key === "ArrowRight" || k === "f") {
         e.preventDefault();
-        applyImageIndex(Math.min(images.length - 1, idxRef.current + 1));
+        applyImageIndex(stepIndex(idxRef.current, 1));
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -327,20 +377,20 @@ export default function ReviewStage1({
         <div className="anno-topbar-center">
           <div className="anno-progress">
             <span className="anno-progress-pos">
-              {idx + 1}/{images.length}
+              {progress.pos ?? "–"}/{progress.count}
             </span>
             <div className="anno-progress-track">
-              <div className="anno-progress-fill" style={{ width: `${imagePct}%` }} />
+              <div className="anno-progress-fill" style={{ width: `${progress.pct}%` }} />
               <input
                 className="anno-progress-range"
                 type="range"
                 min={0}
-                max={Math.max(0, images.length - 1)}
-                value={idx}
-                onChange={(e) => applyImageIndex(Number(e.target.value))}
+                max={progress.max}
+                value={progress.value}
+                onChange={(e) => applyImageIndex(progress.toIndex(Number(e.target.value)))}
               />
             </div>
-            <span className="anno-progress-pct">{imagePct}%</span>
+            <span className="anno-progress-pct">{progress.pct}%</span>
           </div>
           {headerAfterProgress}
         </div>
@@ -348,8 +398,8 @@ export default function ReviewStage1({
           <button
             type="button"
             className="topbar-btn anno-topbar-btn"
-            disabled={idx <= 0}
-            onClick={() => applyImageIndex(Math.max(0, idx - 1))}
+            disabled={stepIndex(idx, -1) === idx}
+            onClick={() => applyImageIndex(stepIndex(idx, -1))}
             title="Ảnh trước (D)"
           >
             D
@@ -357,8 +407,8 @@ export default function ReviewStage1({
           <button
             type="button"
             className="topbar-btn anno-topbar-btn"
-            disabled={idx >= images.length - 1}
-            onClick={() => applyImageIndex(Math.min(images.length - 1, idx + 1))}
+            disabled={stepIndex(idx, 1) === idx}
+            onClick={() => applyImageIndex(stepIndex(idx, 1))}
             title="Ảnh sau (F)"
           >
             F
@@ -395,28 +445,36 @@ export default function ReviewStage1({
                 disabled={images.length <= 1}
               />
             ) : null}
-            <div className="panel-section-title">Images</div>
+            <AnnoImageSearch
+              value={imageFilter}
+              onChange={setImageFilter}
+              matchCount={visibleImageEntries.length}
+              totalCount={images.length}
+            />
           </div>
           <div className="anno-image-list pretty-scroll" ref={imageListRef}>
-            {images.map((im, i) => {
-              const name = im.filename || im.image_source.split("/").pop() || `image-${im.id}`;
-              return (
-                <AnnoImageListItem
-                  key={im.id}
-                  index={i}
-                  name={name}
-                  status={im.status}
-                  active={i === idx}
-                  onClick={() => applyImageIndex(i)}
-                />
-              );
-            })}
+            {visibleImageEntries.map((entry) => (
+              <AnnoImageListItem
+                key={entry.im.id}
+                index={entry.index}
+                imageId={entry.im.id}
+                name={entry.name}
+                status={entry.im.status}
+                active={entry.index === idx}
+                onClick={() => applyImageIndex(entry.index)}
+              />
+            ))}
+            {!visibleImageEntries.length ? (
+              <p className="anno-image-list-empty">Không có ảnh nào khớp</p>
+            ) : null}
           </div>
         </aside>
 
         <div className="annotate-main review-s1-canvas-panel">
           <div className="canvas-stage-wrap">
             <AnnotationCanvas
+              ref={canvasRef}
+              highlightMissing={focusedMissing}
               imageUrl={imageUrl(current.id)}
               imageId={current.id}
               boxes={boxes}
@@ -424,10 +482,16 @@ export default function ReviewStage1({
               tool="hand"
               readOnly
               shapeFilter={shapeFilter}
+              missingBoxes={showMissing ? current.missing_boxes : undefined}
               classOrder={[]}
               uniformStrokeColor={UNIFORM_STROKE}
               onSelect={() => {}}
             />
+            {!!current.missing_boxes?.length && (
+              <div className="missing-legend" title="Phím M để bật/tắt">
+                <i /> Vàng: model có, GT thiếu ({current.missing_boxes.length}) · {showMissing ? "M để ẩn" : "M để hiện"}
+              </div>
+            )}
             <div className="anno-float-tools review-s1-view-tools">
               <button
                 type="button"
@@ -482,7 +546,35 @@ export default function ReviewStage1({
                   <div className="anno-chip-row pretty-scroll">
                     {selectedTags.length === 0 && <span className="anno-muted">—</span>}
                     {selectedTags.map((t) => (
-                      <span key={t} className="anno-chip with-x active">
+                      <span
+                        key={t}
+                        className={`anno-chip with-x ${
+                          t === "Thiếu box" && current.missing_boxes?.length
+                            ? showMissing ? "active" : ""
+                            : "active"
+                        }`}
+                        title={t === "Thiếu box" && current.missing_boxes?.length ? "Bấm để ẩn/hiện box thiếu (phím M)" : undefined}
+                        style={t === "Thiếu box" && current.missing_boxes?.length ? { cursor: "pointer" } : undefined}
+                        onClick={(e) => {
+                          if (t !== "Thiếu box" || !current.missing_boxes?.length) return;
+                          if ((e.target as HTMLElement).closest(".anno-chip-x")) return;
+                          if (showMissing && focusedMissing) {
+                            setShowMissing(false);
+                            setFocusedMissing(false);
+                            return;
+                          }
+                          setShowMissing(true);
+                          setFocusedMissing(true);
+                          canvasRef.current?.focusRects(
+                            (current.missing_boxes ?? []).map((m) => ({
+                              xc: m.x_center,
+                              yc: m.y_center,
+                              w: m.w,
+                              h: m.h,
+                            })),
+                          );
+                        }}
+                      >
                         <span className="anno-chip-label">{t}</span>
                         <button
                           type="button"

@@ -5,12 +5,19 @@ import { AssigneeCombobox } from "../components/AssigneeCombobox";
 import { AssigneesModal } from "../components/AssigneesModal";
 import { ExportOptions, ExportOptionsModal } from "../components/ExportOptionsModal";
 import { ImportGoldenModal } from "../components/ImportGoldenModal";
-import { ImportTaskModal } from "../components/ImportTaskModal";
+import { ImportTaskModal, ImportTaskResult } from "../components/ImportTaskModal";
+import { notifyTaskImport } from "../utils/taskImportSync";
 import { IconExport, IconFolderOpen } from "../components/icons";
 import { TaskDetailHero, TaskDetailInfo } from "../components/TaskDetailHero";
 import TaskStatisticsPanel from "../components/TaskStatisticsPanel";
+import { TaskClassesPanel } from "../components/TaskClassesPanel";
+import { TaskToolsPanel } from "../components/TaskToolsPanel";
+import { ALL_ANNOTATION_TOOLS, AnnotationTool } from "../utils/annotationTools";
 
 type TaskScreenTab = "golden" | "jobs" | "statistics";
+
+/** Job vừa mở — khi quay lại danh sách thì scroll tới đúng dòng này. */
+const lastOpenedJobKey = (taskId: string | undefined) => `task-last-opened-job:${taskId}`;
 
 function formatDateTime(iso: string | undefined) {
   if (!iso) return "—";
@@ -62,12 +69,27 @@ export default function TaskDetailPage() {
   const [selectedGoldenIds, setSelectedGoldenIds] = useState<Set<number>>(new Set());
   const [importGoldenOpen, setImportGoldenOpen] = useState(false);
   const [importTaskOpen, setImportTaskOpen] = useState(false);
+  const [importNotice, setImportNotice] = useState("");
   const [assigneesOpen, setAssigneesOpen] = useState(false);
   const [exportTarget, setExportTarget] = useState<ExportTarget | null>(null);
-  const [pageSize, setPageSize] = useState(20);
   const [taskInfo, setTaskInfo] = useState<TaskDetailInfo | null>(null);
+  const [taskClasses, setTaskClasses] = useState<string[]>([]);
+  const [taskClassColors, setTaskClassColors] = useState<Record<string, string>>({});
+  const [enabledTools, setEnabledTools] = useState<AnnotationTool[]>(ALL_ANNOTATION_TOOLS);
 
-  const loadTask = () => api<TaskDetailInfo>(`/api/tasks/${taskId}`).then(setTaskInfo);
+  const loadTask = () =>
+    api<
+      TaskDetailInfo & {
+        classes?: string[];
+        class_colors?: Record<string, string>;
+        enabled_tools?: AnnotationTool[];
+      }
+    >(`/api/tasks/${taskId}`).then((t) => {
+      setTaskInfo(t);
+      setTaskClasses(t.classes || []);
+      setTaskClassColors(t.class_colors || {});
+      setEnabledTools(t.enabled_tools ?? ALL_ANNOTATION_TOOLS);
+    });
   const loadGolden = () => api<LaImage[]>(`/api/tasks/${taskId}/golden-pool`).then(setGolden);
   const loadJobs = () => api<Job[]>(`/api/jobs/by-task/${taskId}?tab=all`).then(setJobs);
   const loadAssignees = () => api<User[]>(`/api/tasks/${taskId}/assignees`).then(setAssignees);
@@ -83,6 +105,25 @@ export default function TaskDetailPage() {
     setSelectedJobIds(new Set());
     setSelectedGoldenIds(new Set());
   }, [taskId]);
+
+  useEffect(() => {
+    if (screenTab !== "jobs" || jobs.length === 0) return;
+    let id: string | null = null;
+    try {
+      id = sessionStorage.getItem(lastOpenedJobKey(taskId));
+    } catch {
+      return;
+    }
+    if (!id) return;
+    const row = document.querySelector<HTMLElement>(`[data-job-row="${id}"]`);
+    if (!row) return;
+    row.scrollIntoView({ block: "center" });
+    try {
+      sessionStorage.removeItem(lastOpenedJobKey(taskId));
+    } catch {
+      /* ignore */
+    }
+  }, [jobs, screenTab, taskId]);
 
   const allSelected = jobs.length > 0 && jobs.every((j) => selectedJobIds.has(j.id));
   const someSelected = jobs.some((j) => selectedJobIds.has(j.id));
@@ -135,7 +176,10 @@ export default function TaskDetailPage() {
     }
 
     let filename = `task-${taskId}-export.zip`;
-    const body: typeof payload & { job_ids?: number[] } = { ...payload };
+    const body: typeof payload & { job_ids?: number[]; include_skipped: boolean } = {
+      ...payload,
+      include_skipped: opts.includeSkipped,
+    };
     if (target.kind === "selected") {
       const ids = [...selectedJobIds];
       if (!ids.length) throw new Error("Chọn ít nhất một job");
@@ -231,6 +275,11 @@ export default function TaskDetailPage() {
   };
 
   const openJob = (j: Job) => {
+    try {
+      sessionStorage.setItem(lastOpenedJobKey(taskId), String(j.id));
+    } catch {
+      /* sessionStorage unavailable */
+    }
     if (j.state === "need_review" && j.review_stage === 2) {
       nav(`/jobs/${j.id}/review-s2?view_as=reviewer&admin_view=s2`);
     } else if (j.state === "need_review") {
@@ -254,7 +303,7 @@ export default function TaskDetailPage() {
             : "Export";
 
   return (
-    <div className="task-detail-page">
+    <div className={`task-detail-page ${screenTab !== "statistics" ? "task-detail-fixed" : ""}`}>
       <div className="task-detail-toolbar">
         <button type="button" className="task-action-btn task-action-back" onClick={() => nav("/admin")}>
           ← Task dashboard
@@ -278,6 +327,12 @@ export default function TaskDetailPage() {
 
       {taskInfo && (
         <TaskDetailHero task={taskInfo} onRenamed={(name) => setTaskInfo((t) => (t ? { ...t, name } : t))} />
+      )}
+
+      {importNotice && (
+        <p className="task-import-notice" role="status">
+          {importNotice}
+        </p>
       )}
 
       <div className="task-screen-tabs">
@@ -314,7 +369,7 @@ export default function TaskDetailPage() {
       </div>
 
       {screenTab === "golden" ? (
-        <div className={`dashboard-panel ${goldenEmpty ? "dashboard-panel-fill" : ""}`}>
+        <div className={`dashboard-panel ${goldenEmpty ? "dashboard-panel-fill" : "dashboard-panel-table"}`}>
           {goldenEmpty ? (
             <div className="golden-empty-center">
               <button
@@ -372,7 +427,7 @@ export default function TaskDetailPage() {
                   </button>
                 </div>
               </div>
-              <div className="jobs-table-wrap">
+              <div className="jobs-table-wrap jobs-table-scroll jobs-table-fill">
                 <table className="jobs-table jobs-table-task golden-pool-table">
                   <thead>
                     <tr>
@@ -430,7 +485,21 @@ export default function TaskDetailPage() {
           )}
         </div>
       ) : screenTab === "jobs" ? (
-        <div className={`dashboard-panel ${jobs.length === 0 ? "dashboard-panel-fill" : ""}`}>
+        <div className={`dashboard-panel ${jobs.length === 0 ? "dashboard-panel-fill" : "dashboard-panel-table"}`}>
+          {taskId && (
+            <TaskToolsPanel taskId={taskId} enabledTools={enabledTools} onUpdated={setEnabledTools} />
+          )}
+          {taskId && (
+            <TaskClassesPanel
+              taskId={taskId}
+              classes={taskClasses}
+              classColors={taskClassColors}
+              onUpdated={(classes, classColors) => {
+                setTaskClasses(classes);
+                setTaskClassColors(classColors);
+              }}
+            />
+          )}
           {jobs.length === 0 ? (
             <div className="dashboard-empty">
               <p>Chưa có job.</p>
@@ -451,19 +520,6 @@ export default function TaskDetailPage() {
                   <span className="jobs-bulk-check-label">Chọn job</span>
                 </label>
                 <div className="jobs-bulk-actions">
-                  <label className="jobs-page-size">
-                    <span>List view</span>
-                    <select
-                      value={pageSize}
-                      onChange={(e) => setPageSize(Number(e.target.value))}
-                      aria-label="Số job tối đa hiển thị"
-                    >
-                      <option value={10}>10</option>
-                      <option value={20}>20</option>
-                      <option value={50}>50</option>
-                      <option value={100}>100</option>
-                    </select>
-                  </label>
                   <button
                     type="button"
                     className="task-action-btn task-action-assignees"
@@ -482,10 +538,7 @@ export default function TaskDetailPage() {
                 </div>
               </div>
 
-              <div
-                className="jobs-table-wrap jobs-table-scroll"
-                style={{ maxHeight: `calc(${pageSize} * 2.75rem + 2.75rem)` }}
-              >
+              <div className="jobs-table-wrap jobs-table-scroll jobs-table-fill">
                 <table className="jobs-table jobs-table-task">
                   <thead>
                     <tr>
@@ -501,7 +554,7 @@ export default function TaskDetailPage() {
                   </thead>
                   <tbody>
                     {jobs.map((j) => (
-                      <tr key={j.id}>
+                      <tr key={j.id} data-job-row={j.id}>
                         <td className="col-check">
                           <input
                             type="checkbox"
@@ -584,7 +637,16 @@ export default function TaskDetailPage() {
         <ImportTaskModal
           taskId={taskId}
           onClose={() => setImportTaskOpen(false)}
-          onImported={() => {
+          onImported={(result: ImportTaskResult) => {
+            const updated = result.updated ?? 0;
+            const total = result.total ?? updated;
+            const taskImages = taskInfo?.img_num;
+            let msg = `Import xong: ${updated}/${total} ảnh trong JSON đã được gán nhãn.`;
+            if (typeof taskImages === "number" && taskImages > total) {
+              msg += ` Task có ${taskImages} ảnh — chỉ ảnh có entry trong JSON mới có nhãn.`;
+            }
+            setImportNotice(msg);
+            notifyTaskImport(taskId);
             loadJobs().catch(console.error);
             loadGolden().catch(console.error);
           }}
@@ -594,6 +656,7 @@ export default function TaskDetailPage() {
       {exportTarget && (
         <ExportOptionsModal
           title={exportTitle}
+          showSkippedOption={exportTarget.kind !== "golden"}
           onClose={() => setExportTarget(null)}
           onConfirm={(opts) => runExport(exportTarget, opts)}
         />

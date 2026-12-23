@@ -27,7 +27,9 @@ services:
       TZ: ${TZ}
     volumes:
       - storage_data:${STORAGE_ROOT}
-      - ./sample_images:${STORAGE_ROOT}/sample_images:ro
+      - ./mapping_data:${STORAGE_ROOT}/mapping_data:ro
+      - /home/duongnt/codes/autolabel/rl_refine_archive/data/ds_rf1/images:${STORAGE_ROOT}/mapping_data/ds_rf1:ro
+      - /home/duongnt/codes/traffic_sign_detection/OCR_Camera/export/frames:${STORAGE_ROOT}/mapping_data/traffic_frames:ro
     ports:
       - "8001:8000"
     depends_on:

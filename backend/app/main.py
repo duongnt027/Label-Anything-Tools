@@ -43,9 +43,37 @@ def seed_users():
         db.close()
 
 
+def ensure_schema():
+    from sqlalchemy import text
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE task ADD COLUMN IF NOT EXISTS class_colors JSONB NOT NULL DEFAULT '{}'::jsonb"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE images ADD COLUMN IF NOT EXISTS is_skipped BOOLEAN NOT NULL DEFAULT false"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE images ADD COLUMN IF NOT EXISTS missing_boxes JSONB NOT NULL DEFAULT '[]'::jsonb"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER TABLE task ADD COLUMN IF NOT EXISTS enabled_tools TEXT[] NOT NULL "
+                "DEFAULT ARRAY['segment','image_caption','box','box_caption','ocr']"
+            )
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    ensure_schema()
     ensure_storage()
     seed_users()
     yield

@@ -15,6 +15,7 @@ export function ClassCombobox({
   onChange,
   onCommitNew,
   classIndex,
+  classColors,
   onFocusField,
 }: {
   classes: string[];
@@ -24,6 +25,7 @@ export function ClassCombobox({
   onChange: (className: string) => void;
   onCommitNew: (className: string) => void | Promise<void>;
   classIndex: Map<string, number>;
+  classColors?: Record<string, string>;
   onFocusField?: () => void;
 }) {
   const [query, setQuery] = useState(value);
@@ -178,7 +180,7 @@ export function ClassCombobox({
     }
   };
 
-  const colorOf = (cls: string) => classColorForName(cls, classIndex);
+  const colorOf = (cls: string) => classColorForName(cls, classIndex, classColors);
 
   const filterMenu =
     open && menuPos && !disabled && !pickerOpen ? (

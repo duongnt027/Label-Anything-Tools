@@ -114,6 +114,15 @@ export function IconEyeOff({ size = 16 }: { size?: number }) {
   );
 }
 
+export function IconSearch({ size = 14 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" aria-hidden>
+      <circle cx="11" cy="11" r="7" />
+      <path strokeLinecap="round" d="m16.5 16.5 4 4" />
+    </svg>
+  );
+}
+
 export function IconChevronRight({ size = 16, className }: { size?: number; className?: string }) {
   return (
     <svg
@@ -127,6 +136,53 @@ export function IconChevronRight({ size = 16, className }: { size?: number; clas
       aria-hidden
     >
       <path strokeLinecap="round" strokeLinejoin="round" d="m9 6 6 6-6 6" />
+    </svg>
+  );
+}
+
+export function IconInfo({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <circle cx="12" cy="12" r="9" />
+      <path strokeLinecap="round" d="M12 11v5" />
+      <path strokeLinecap="round" d="M12 8h.01" />
+    </svg>
+  );
+}
+
+export function IconImageCaption({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <rect x="3" y="4" width="18" height="12" rx="1.5" />
+      <path strokeLinecap="round" strokeLinejoin="round" d="m6 13 3.5-3.5 3 3L15 10l3 3" />
+      <path strokeLinecap="round" d="M5 20h14" />
+    </svg>
+  );
+}
+
+export function IconBoxCaption({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <rect x="3" y="3" width="11" height="11" rx="1" />
+      <path strokeLinecap="round" d="M17 9h4M17 13h4M8 18h13" />
+    </svg>
+  );
+}
+
+export function IconOcr({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M4 8V5a1 1 0 0 1 1-1h3M16 4h3a1 1 0 0 1 1 1v3M20 16v3a1 1 0 0 1-1 1h-3M8 20H5a1 1 0 0 1-1-1v-3" />
+      <path strokeLinecap="round" strokeLinejoin="round" d="M8 9h8M12 9v7" />
+    </svg>
+  );
+}
+
+export function IconBook({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M4 5a2 2 0 0 1 2-2h13v16H6a2 2 0 0 0-2 2V5Z" />
+      <path strokeLinecap="round" strokeLinejoin="round" d="M4 19a2 2 0 0 1 2-2h13" />
     </svg>
   );
 }

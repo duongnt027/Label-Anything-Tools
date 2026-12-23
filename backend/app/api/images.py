@@ -9,7 +9,7 @@ from app.models import Box, BoxStatus, Image, Job, JobState, LogAction, LogTarge
 from app.schemas import BoxIn, BoxUpdate, ImageUpdate
 from app.services.jobs import touch_job_lock, write_log
 from app.services.status import sync_box_status_from_tags
-from app.services.tasks import box_to_dict, image_to_dict, storage_path
+from app.services.tasks import box_log_diff, box_log_snapshot, box_to_dict, image_to_dict, storage_path
 
 router = APIRouter(prefix="/api/images", tags=["images"])
 
@@ -166,6 +166,8 @@ def update_image(
                 raise HTTPException(400, "Xóa Accept S1 / Accept All trước khi thêm tag khác")
         img.tag = new_tags
         img.details = _prune_image_tag_details(img.details, new_tags)
+    if body.is_skipped is not None:
+        img.is_skipped = body.is_skipped
     # Accept S1/All: reviewer removes manually; annotator clears only via caption / add-delete box
     if caption_changed and _annotator_may_clear_accept(user, job):
         _strip_accept_tags(img)
@@ -330,6 +332,7 @@ def add_box(
     )
     db.add(box)
     if job:
+        db.flush()  # need box.id for the log detail
         touch_job_lock(db, job, user.id)
         write_log(
             db,
@@ -337,6 +340,7 @@ def add_box(
             action=LogAction.add_box,
             target_type=LogTargetType.box,
             target_id=img.id,
+            detail=json.dumps(box_log_snapshot(box), ensure_ascii=False),
         )
     db.commit()
     db.refresh(box)
@@ -355,6 +359,7 @@ def update_box(
         raise HTTPException(404)
     img = box.image
     job = _assert_image_editable(db, user, img)
+    before = box_log_snapshot(box)
     data = body.model_dump(exclude_unset=True)
     if "class_name" in data:
         box.class_ = data.pop("class_name")
@@ -378,6 +383,7 @@ def update_box(
             action=LogAction.edit_box,
             target_type=LogTargetType.box,
             target_id=box.id,
+            detail=json.dumps(box_log_diff(before, box_log_snapshot(box)), ensure_ascii=False),
         )
     db.commit()
     return box_to_dict(box)
@@ -399,6 +405,7 @@ def delete_box(
         raise HTTPException(403)
     if _annotator_may_clear_accept(user, job):
         _strip_accept_tags(img)
+    snapshot = box_log_snapshot(box)
     db.delete(box)
     if job:
         touch_job_lock(db, job, user.id)
@@ -408,6 +415,7 @@ def delete_box(
             action=LogAction.delete_box,
             target_type=LogTargetType.box,
             target_id=box_id,
+            detail=json.dumps(snapshot, ensure_ascii=False),
         )
     db.commit()
     return {"ok": True}
